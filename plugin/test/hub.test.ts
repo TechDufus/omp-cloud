@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { cloudErrorFromStatus } from "../src/errors";
 import type { FollowOptions } from "../src/events";
 import { HubComponent, type HubApi, type HubResult } from "../src/hub";
@@ -105,6 +106,20 @@ describe("HubComponent", () => {
 	test("a plain terminal shows every key the hub takes: selection, each action and close", async () => {
 		const { hub } = await make(threads);
 		expect(rowOf(hub, "Select")).toMatch(/Select up down\s+Open o\s+Send s\s+Answer a\s+Pull p\s+Resume r\s+Stop x\s+Delete d\s+Close escape/);
+	});
+
+	test("in a terminal shorter than the hub, the selected thread's detail gives way and the key row stays on screen", async () => {
+		const long = (t: ThreadSummary): ThreadDetail => ({ ...detailOf(t), turns: [turn(1, { title: "Long", reply: Array.from({ length: 40 }, (_, i) => `paragraph ${i}\n`).join("\n") })] });
+		const screen = { rows: () => 30, theme: PLAIN_THEME };
+		const hub = new HubComponent({ api: { whoami: async () => whoami(), listThreads: async () => threads, thread: async id => long(threads.find(x => x.id === id) ?? threads[0]!), events: new Feed().source }, done: () => {}, now: () => NOW, inbox: new Inbox(), screen });
+		await hub.refresh();
+		const drawn = rows(hub);
+		expect(drawn.length).toBeLessThanOrEqual(30);
+		expect(drawn.join("\n")).toContain("… more of this thread: o opens it");
+		expect(rowOf(hub, "Select")).toContain("Close escape");
+		const tall = new HubComponent({ api: { whoami: async () => whoami(), listThreads: async () => threads, thread: async id => detailOf(threads.find(x => x.id === id) ?? threads[0]!), events: new Feed().source }, done: () => {}, now: () => NOW, inbox: new Inbox(), screen: { rows: () => 200, theme: PLAIN_THEME } });
+		await tall.refresh();
+		expect(shown(tall)).not.toContain("… more of this thread");
 	});
 
 	test("a cloud that runs no provider says how to add one", async () => {

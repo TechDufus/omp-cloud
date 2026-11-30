@@ -996,7 +996,7 @@ export class Cloud implements CardActions, ToolCloud {
 			let result: HubResult | undefined;
 			try {
 				result = await custom<HubResult | undefined>(
-					(_ui, _theme, _keybindings, done) => {
+					(ui, theme, _keybindings, done) => {
 						const hub = new HubComponent({
 							serverHost: serverHostOf(s.conn.paired),
 							// Explicit arrows: the hub hands `events` to the follower as a bare function.
@@ -1012,6 +1012,7 @@ export class Cloud implements CardActions, ToolCloud {
 							},
 							done,
 							inbox: this.#inbox,
+							screen: { rows: () => ui.size().rows, theme },
 						});
 						made.push(hub);
 						hub.start();

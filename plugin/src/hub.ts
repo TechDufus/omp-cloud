@@ -7,7 +7,9 @@
  * its event stream, and its lifecycle events refetch the list and the thread at once.
  */
 
-import { signal, type KeyEvent } from "@oh-my-pi/pi-tui";
+import { nativeRendering, signal, type KeyEvent } from "@oh-my-pi/pi-tui";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { fullAccess } from "./access";
 import { COUNT_BADGES, hoverRows, inventoryThread, nativeTile, patternProviders } from "./cards";
 import { shortName } from "./commands";
@@ -18,7 +20,7 @@ import type { Inbox } from "./inbox";
 import { loginHint } from "./login";
 import { repoLabel } from "./repo-key";
 import type { ThreadDetail, ThreadEvent, ThreadSummary, Whoami } from "./types";
-import { col, item, kbd, list, md, node, row, span, text, type UiNode } from "./ui";
+import { canvas, col, item, kbd, list, md, node, row, span, text, type UiNode } from "./ui";
 
 export type HubAction = "send" | "answer" | "open" | "stop" | "pull" | "resume" | "delete" | "update";
 
@@ -46,12 +48,22 @@ export interface HubDeps {
 	followOptions?: FollowOptions;
 	/** What the user's own threads reported while they worked elsewhere; opening a thread's detail reads it. */
 	inbox: Pick<Inbox, "unread" | "unreadFor" | "read" | "keepOnly">;
+	/**
+	 * The screen in a plain terminal, where an overlay taller than the screen loses its foot (the key row): its height in
+	 * rows (reactive) and the theme the hub measures itself with. Absent (tests, Tern, which scrolls a sheet itself), the
+	 * hub is never cut.
+	 */
+	screen?: { rows(): number; theme: Theme };
 }
 
 /** Rows of the thread list shown at once. */
 const LIST_ROWS = 10;
 const REFRESH_WHOAMI_EVERY = 5;
 const KEEP_EVENTS = 12;
+/** The hub's own column. */
+const HUB_PROPS = { role: "omp.cloud.hub", gap: "md" } as const;
+/** Rows an overlay takes beyond its body in a plain terminal: its top and bottom border. */
+const OVERLAY_FRAME_ROWS = 2;
 /** A thread's stream that stays down this long shows its error in the hub, which keeps retrying. */
 const HUB_STALE_MS = 15_000;
 const KEY_ACTIONS: [string, HubAction][] = [
@@ -369,9 +381,10 @@ export class HubComponent {
 				"threads",
 			),
 		);
-		if (t) rows.push(this.#detailOf(t, now));
+		const middle: UiNode[] = [];
+		if (t) middle.push(this.#detailOf(t, now));
 		if (this.#events.length > 0) {
-			rows.push(
+			middle.push(
 				col(
 					[
 						text([span("Live", "muted")], { wrap: "none" }),
@@ -388,8 +401,21 @@ export class HubComponent {
 				),
 			);
 		}
-		rows.push(this.#actions(t !== undefined, update !== undefined));
-		return col(rows, { role: "omp.cloud.hub", gap: "md" });
+		const actions = this.#actions(t !== undefined, update !== undefined);
+		const screen = this.#d.screen;
+		if (middle.length === 0 || !screen || nativeRendering()) return col([...rows, ...middle, actions], HUB_PROPS);
+		const body = col(middle, { gap: "md" }, "middle");
+		const whole = col([...rows, body, actions], HUB_PROPS);
+		// A plain terminal cuts an overlay taller than the screen at its bottom, key row and frame included: the selected
+		// thread's detail gives up the rows that do not fit, measured by painting the hub as it would be drawn.
+		const fitted = canvas(width => {
+			const drawn = renderBlock(body, width, { theme: screen.theme }).rows;
+			const over = renderBlock(whole, width, { theme: screen.theme }).rows.length + OVERLAY_FRAME_ROWS - screen.rows();
+			if (over <= 0) return drawn;
+			const keep = Math.max(0, drawn.length - over - 1);
+			return [...drawn.slice(0, keep), screen.theme.fg("dim", "… more of this thread: o opens it")];
+		}, "middle");
+		return col([...rows, fitted, actions], HUB_PROPS);
 	}
 
 	/** The selected thread as its job tile, its facts, its question, and its latest turn. */
