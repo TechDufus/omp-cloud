@@ -102,6 +102,11 @@ describe("HubComponent", () => {
 		expect(rowOf(hub, "title of c")).toMatch(/ {3}title of c\s+zz99yy · t1\s+idle/);
 	});
 
+	test("a plain terminal shows every key the hub takes: selection, each action and close", async () => {
+		const { hub } = await make(threads);
+		expect(rowOf(hub, "Select")).toMatch(/Select up down\s+Open o\s+Send s\s+Answer a\s+Pull p\s+Resume r\s+Stop x\s+Delete d\s+Close escape/);
+	});
+
 	test("a cloud that runs no provider says how to add one", async () => {
 		const { hub } = await make(threads, { whoami: async () => whoami({ modelPatterns: [] }) });
 		expect(shown(hub, 200)).toContain("no providers · /cloud login <provider>");

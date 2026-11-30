@@ -429,9 +429,10 @@ export class HubComponent {
 		return col(parts, { role: "omp.cloud.detail", gap: "sm" }, `detail-${t.id}`);
 	}
 
-	/** The keys as buttons; the thread's are left out with no thread, Update only when the owner can install one. */
+	/** The keys: the list's own (not a button: nothing to click) and the actions as buttons; the thread's are left out with no thread, Update only when the owner can install one. */
 	#actions(thread: boolean, update: boolean): UiNode {
 		const buttons = [
+			...(thread ? [row([text("Select", { wrap: "none", tone: "muted" }), kbd("up", "up"), kbd("down", "down")], { role: "omp.hint", gap: "xs", align: "center" }, "select")] : []),
 			...(thread ? HUB_BUTTONS.map(b => button(b.act, b.label, b.key, b.tone)) : []),
 			...(update ? [button("update", "Update", "u", "accent")] : []),
 			node("spacer", { grow: 1 }, undefined, "spacer"),
