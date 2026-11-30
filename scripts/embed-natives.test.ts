@@ -65,7 +65,7 @@ describe("this repository's x64 natives", () => {
 });
 
 describe("the generated manifest module", () => {
-	test("lists variant, filename, size and a frame that decompresses to the addon's bytes", () => {
+	test("lists variant, filename, size, the content hash the loader extracts by and a frame that decompresses to the addon's bytes", () => {
 		fakeAddons(join(dir, "src"), ["pi_natives.linux-x64-modern.node", "pi_natives.linux-x64-baseline.node"]);
 		const manifest = compressAddons(addonsIn(join(dir, "src"), "x86_64"), "x86_64", VERSION, join(dir, "work"));
 		expect(manifest.platformTag).toBe("linux-x64");
@@ -79,6 +79,9 @@ describe("the generated manifest module", () => {
 			const frame = readFileSync(file.frame);
 			expect(frame.length).toBeLessThan(original.length);
 			expect(Buffer.from(Bun.zstdDecompressSync(frame)).equals(original)).toBe(true);
+			// The loader refuses anything but hex, and names the extraction directory after it.
+			expect(file.hash).toBe(Bun.hash.xxHash64(original).toString(16).padStart(16, "0"));
+			expect(file.hash).toMatch(/^[0-9a-f]{16}$/);
 		}
 		expect(readdirSync(join(dir, "work")).sort()).toEqual(["pi_natives.linux-x64-baseline.node.zst", "pi_natives.linux-x64-modern.node.zst"]);
 	});
@@ -108,7 +111,7 @@ describe("the generated manifest module", () => {
 		expect(embedded).toEqual({
 			platformTag: "linux-arm64",
 			version: VERSION,
-			files: [{ variant: "default", filename: "pi_natives.linux-arm64.node", size: "pi_natives.linux-arm64.node".length * 500, zstdPath }],
+			files: [{ variant: "default", filename: "pi_natives.linux-arm64.node", size: "pi_natives.linux-arm64.node".length * 500, hash: manifest.files[0]?.hash, zstdPath }],
 		});
 		const frame = readFileSync(join(dir, "embedded", zstdPath));
 		expect(Buffer.from(Bun.zstdDecompressSync(frame)).toString()).toBe("pi_natives.linux-arm64.node".repeat(500));

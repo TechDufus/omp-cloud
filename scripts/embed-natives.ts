@@ -9,7 +9,8 @@
  *
  * What the loader (`node_modules/@oh-my-pi/pi-natives/native/loader-state.js`) needs of the manifest:
  * `platformTag` (`linux-x64`, `linux-arm64`) and `version` equal to the package's own, and `files` of
- * `{variant, filename, size, zstdPath}` where `size` is the decompressed byte count, `filename` a bare
+ * `{variant, filename, size, hash, zstdPath}` where `size` is the decompressed byte count, `hash` the decompressed addon's
+ * xxHash64 as 16 hex digits (omp 19.3 refuses a file without one and extracts to `embedded-<hash>/`), `filename` a bare
  * `pi_natives.<tag>[-<variant>].node` and `zstdPath` a readable zstd frame. x64 carries `modern` (AVX2) and `baseline`;
  * the other architectures one `default`. It extracts just the variant the CPU selects into `~/.omp/natives/<version>/`.
  */
@@ -39,6 +40,8 @@ export interface EmbeddedFile {
 	variant: AddonVariant;
 	filename: string;
 	size: number;
+	/** xxHash64 of the decompressed addon, 16 hex digits (omp's `packages/natives/scripts/embed-native.ts`). */
+	hash: string;
 	/** The zstd frame of the `.node` on disk (the module imports it as an embedded file). */
 	frame: string;
 }
@@ -140,7 +143,7 @@ export function compressAddons(addons: readonly AddonSource[], arch: NativeArch,
 		const partial = `${frame}.partial`;
 		writeFileSync(partial, Bun.zstdCompressSync(bytes));
 		renameSync(partial, frame);
-		return { variant: addon.variant, filename: addon.filename, size: bytes.length, frame };
+		return { variant: addon.variant, filename: addon.filename, size: bytes.length, hash: Bun.hash.xxHash64(bytes).toString(16).padStart(16, "0"), frame };
 	});
 	return { platformTag: NATIVE_TARGETS[arch].platformTag, version, files };
 }
@@ -152,7 +155,7 @@ export function compressAddons(addons: readonly AddonSource[], arch: NativeArch,
 export function embeddedAddonSource(manifest: EmbeddedManifest): string {
 	const imports = manifest.files.map((file, i) => `import frame${i} from ${JSON.stringify(file.frame)} with { type: "file" };`);
 	const files = manifest.files.map(
-		(file, i) => `\t\t{ variant: ${JSON.stringify(file.variant)}, filename: ${JSON.stringify(file.filename)}, size: ${file.size}, zstdPath: frame${i} },`,
+		(file, i) => `\t\t{ variant: ${JSON.stringify(file.variant)}, filename: ${JSON.stringify(file.filename)}, size: ${file.size}, hash: ${JSON.stringify(file.hash)}, zstdPath: frame${i} },`,
 	);
 	return [
 		...imports,
