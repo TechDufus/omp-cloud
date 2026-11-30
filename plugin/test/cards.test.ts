@@ -736,6 +736,36 @@ describe("the list card", () => {
 					state: "VM kept",
 				});
 			});
+
+			test("names the branch, the changes and where it was pushed; a running thread has a VM; an archived one has none", () => {
+				tern();
+				const result = { branch: "omp-cloud/aaaaaak3x9fa", head: "0123456789", base: "main", filesChanged: 2, insertions: 31, deletions: 4, pushed: true, pushError: "", pushRef: "bots/x", updatedAt: "" };
+				expect(detailsOf(tileOf(one({ result })))).toMatchObject({ branch: "omp-cloud/aaaaaak3x9fa", changes: "+31 −4 · 2 files", pushed: "pushed to bots/x" });
+				expect(detailsOf(tileOf(one({ phase: "working" })))).toMatchObject({ state: "VM running" });
+				const archived = detailsOf(tileOf(one({ archivedAt: new Date(2026, 9, 8, 12).toISOString() })));
+				expect(archived.state).toBe("archived Oct 8 · no VM, the next message restores it");
+				// A thread the cloud runs on its fallback model names none.
+				expect(detailsOf(tileOf(one({ model: "", thinking: "" })))).not.toHaveProperty("model");
+			});
+
+			test("without metrics there is no widget, only the details", () => {
+				tern();
+				expect(hovercardOf(tileOf(one({ metrics: null })))?.c?.map(n => n.k)).toEqual(["kv"]);
+			});
+
+			test("a thread whose latest turn failed reads as failed in the tile and its hover card; a completed latest turn is not a failure", () => {
+				tern();
+				const latest = { id: 3, state: "failed" as const, title: "", reply: "", error: "spend cap reached", completedAt: "" };
+				const tile = tileOf(one({ latest }));
+				expect(tile.p?.tone).toBe("error");
+				expect(spansOf(byRole(tile, "omp.job.tile.stage"))).toEqual([{ t: "spend cap reached", s: "dim" }]);
+				const details = hovercardOf(tile)?.c?.at(-1);
+				const items = details?.p?.items;
+				expect(Array.isArray(items) ? items[0] : undefined).toMatchObject({ k: "failed", v: "spend cap reached" });
+				const fine = tileOf(one({ latest: { ...latest, state: "done", error: "" } }));
+				expect(fine.p?.tone).toBe("success");
+				expect(JSON.stringify(hovercardOf(fine))).not.toContain("failed");
+			});
 		});
 
 		test("with no current repository every group starts open", () => {
@@ -1073,240 +1103,207 @@ describe("plain cards", () => {
 		expect(cardPlain(question({ options: [], recommended: null })).at(-1)).toBe("/cloud answer k3x9fa <text>");
 		expect(cardPlain(question({ multi: true }))).toContain("  ☐ postgres  ← recommended");
 	});
-
-	test("PlainCard wraps long lines to the width", () => {
-		expect(new PlainCard(["abcdefghijkl"]).render(10)).toEqual(["abcdefghij", "kl"]);
-	});
-
-	test("PlainCard describes itself as a card of its first line over one monospace block, never rows", () => {
-		const all: DescribeContext = { cols: 100, reduceMotion: false, dark: true, supports: () => true, feature: () => false };
-		const node = new PlainCard(["head line", "k1        v1", "", "k2        v2"]).describe(all);
-		expect(node?.k).toBe("card");
-		expect(node?.p?.role).toBe("omp.cloud.card");
-		expect(node?.k === "card" && node.p?.head).toEqual([{ t: "head line", s: "strong" }]);
-		const [body] = node?.c ?? [];
-		expect(body && "k" in body && body.k === "text" && body.p?.spans).toEqual([{ t: "k1        v1\n\nk2        v2", s: "mono" }]);
-		expect(new PlainCard(["only"]).describe(all)?.c).toEqual([]);
-		expect(new PlainCard(["x"]).describe({ ...all, supports: kind => kind !== "card" })).toBeNull();
-	});
 });
-
-initThemeSync();
-
-/** What a theme styles with: the colouring is dropped so tests read plain text, everything else (glyphs, box characters) is omp's own. */
-const PLAIN_STYLES: Record<string, unknown> = {
-	fg: (_c: string, t: string) => t,
-	bg: (_c: string, t: string) => t,
-	bold: (t: string) => t,
-	italic: (t: string) => t,
-	underline: (t: string) => t,
-	strikethrough: (t: string) => t,
-	inverse: (t: string) => t,
-	getBgAnsi: () => "",
-	getFgAnsi: () => "",
-};
-
-/** omp's own theme without colour, so a frame's box, markers and header glyphs are the real ones and its text is readable. */
-const theme: Theme = new Proxy(hostTheme, {
-	get(target, prop) {
-		if (typeof prop === "string" && prop in PLAIN_STYLES) return PLAIN_STYLES[prop];
-		if (prop === "styledSymbol") return (key: Parameters<Theme["symbol"]>[0]) => target.symbol(key);
-		const value: unknown = Reflect.get(target, prop, target);
-		return typeof value === "function" ? value.bind(target) : value;
-	},
-});
-
-function message(details: unknown) {
-	return { role: "custom" as const, customType: "omp-cloud", content: "[cloud] x", display: true, details, timestamp: 0 };
-}
 
 describe("card renderer", () => {
-	test("renders plain wrapped text when pi-tui could not be imported", () => {
-		const render = cardRenderer(() => undefined, NO_ACTIONS);
-		const c = render(message(turnCard()), { expanded: false }, theme);
-		expect(c).toBeInstanceOf(PlainCard);
-		const rows = c?.render(60) ?? [];
-		expect(rows[0]).toBe(`✓ ${ID} · turn 2 done: Added Greet`);
-		expect(rows.join("\n")).toContain("See **tests**.");
-	});
-
-	test("falls back to plain text when building the rich card throws", () => {
-		const broken = {
-			Container: class {
-				constructor() {
-					throw new Error("boom");
-				}
-			},
-		} as unknown as TuiModule;
-		const c = cardRenderer(() => broken, NO_ACTIONS)(message(turnCard()), { expanded: true }, theme);
-		expect(c).toBeInstanceOf(PlainCard);
-	});
-
 	test("a message that carries no card is left to the host's default rendering", () => {
-		const render = cardRenderer(() => undefined, NO_ACTIONS);
+		const render = cardRenderer(NO_ACTIONS);
 		expect(render(message(undefined), { expanded: false }, theme)).toBeUndefined();
 		expect(render(message("Handed off to cloud thread x: do it"), { expanded: false }, theme)).toBeUndefined();
 		for (const v of [CARD_VERSION - 1, CARD_VERSION - 4, CARD_VERSION + 1, undefined]) {
 			expect(render(message({ ...turnCard(), v }), { expanded: false }, theme)).toBeUndefined();
+			expect(render(message({ ...inventoryCard(whoami(), [], NOW), v }), { expanded: false }, theme)).toBeUndefined();
 		}
 	});
 
-	test("the host's pi-tui builds every card kind; the turn card shows reply, diffstat and a collapsed events disclosure", async () => {
-		const tui = await loadTui();
-		expect(tui).toBeDefined();
-		if (!tui) return;
+	test("every card kind is a node tree a plain terminal paints; the turn card shows reply, diffstat and a collapsed events fold", () => {
 		const inv = inventoryCard(whoami(), [summary({ id: ID })], NOW);
 		const notice = noticeCard(ID, "Pulled omp-cloud/x @ 01234567", ["2 commits · +3 −1", "  abc1234 add one", "next: git merge --ff-only omp-cloud/x"], "Some **bold** reply");
-		for (const d of [launch(), turnCard(), question(), inv, notice]) {
-			const rows = buildRichCard(d, tui, theme, false).render(100);
-			expect(rows.length).toBeGreaterThan(1);
+		for (const d of [launch(), turnCard(), question(), inv, notice, updateCard("0.5.1", "notes"), loginCard({ provider: "openai-codex", url: "https://example.com/x", userCode: "", instructions: "" })]) {
+			expect(paint(renderCard(d), 100).length).toBeGreaterThan(1);
 		}
-		const text = buildRichCard(turnCard(), tui, theme, false)
-			.render(100)
-			.join("\n");
+		const text = paint(renderCard(turnCard()), 100).join("\n");
 		expect(text).toContain(`${ID} · turn 2 done: Added Greet`);
 		expect(text).toContain("+31");
 		expect(text).toContain("pushed");
 		expect(text).toContain("events (1)");
 		expect(text).not.toContain("read a.go");
-		const expanded = buildRichCard(turnCard(), tui, theme, true).render(100).join("\n");
-		expect(expanded).toContain("read a.go");
-		const prText = buildRichCard(turnCard({ prUrl: "https://github.com/o/r/pull/7" }), tui, theme, false).render(200).join("\n");
-		expect(prText).toContain("PR #7 https://github.com/o/r/pull/7");
+		expect(paint(renderCard(turnCard(), { expanded: true }), 100).join("\n")).toContain("read a.go");
+		expect(paint(renderCard(turnCard({ prUrl: "https://github.com/o/r/pull/7" })), 200).join("\n")).toContain("PR #7 https://github.com/o/r/pull/7");
 		expect(text).not.toContain("PR #");
-		const launchText = buildRichCard(launch(), tui, theme, false).render(100).join("\n");
+		const launchText = paint(renderCard(launch(), { expanded: true }), 100).join("\n");
 		expect(launchText).toContain("and 10 more");
 		expect(launchText).toContain("certs/server.pem");
 		expect(launchText).toContain("thinking high");
 		expect(launchText).toContain("overlays/0-team.yml");
-		const invText = buildRichCard(inv, tui, theme, false).render(100).join("\n");
-		expect(invText).toContain("☁ omp-cloud · owner");
+		const invText = paint(renderCard(inv), 100).join("\n");
+		expect(invText).toContain("☁ omp-cloud  owner");
 		expect(invText).toContain("anthropic");
-		const noticeText = buildRichCard(notice, tui, theme, false).render(100).join("\n");
+		const noticeText = paint(renderCard(notice), 100).join("\n");
 		expect(noticeText).toContain("Pulled omp-cloud/x @ 01234567");
 		expect(noticeText).toContain("2 commits · +3 −1");
 		expect(noticeText).toContain("  abc1234 add one");
 		expect(noticeText).toContain("Some bold reply");
 		expect(noticeText).not.toContain("**");
-		expect(buildRichCard(noticeCard("", "only a title", []), tui, theme, false).render(100).join("\n")).toContain("only a title");
+		expect(paint(renderCard(noticeCard("", "only a title", [])), 100).join("\n")).toContain("only a title");
+	});
+
+	test("the host's expansion changes the fold and nothing else: each call builds the same keys", () => {
+		const keys = (root: UiNode) => walk(tree(root)).map(n => n.key);
+		setNativeRenderingForTest(true);
+		const closed = renderCard(turnCard());
+		const open = renderCard(turnCard(), { expanded: true });
+		expect(keys(open)).toEqual(keys(closed));
+		const folds = (root: UiNode) => walk(tree(root)).flatMap(n => (n.p?.collapsible === true ? [n.p.collapsed] : []));
+		expect(folds(closed)).toEqual([true, true]);
+		expect(folds(open)).toEqual([false, false]);
+	});
+});
+
+describe("the ledgers", () => {
+	afterEach(() => {
+		QUESTIONS.clear();
+		AGENT_IDS.clear();
+	});
+
+	test("each one's version moves on every update, so a node that reads it repaints by itself", () => {
+		const seen = computed(() => `${QUESTIONS.version()}:${AGENT_IDS.version()}`);
+		const moved = (change: () => void) => {
+			const before = seen();
+			change();
+			expect(seen()).not.toBe(before);
+		};
+		moved(() => QUESTIONS.settle(ID, []));
+		moved(() => QUESTIONS.clear());
+		moved(() => AGENT_IDS.set(ID, "Greet"));
+		moved(() => AGENT_IDS.set(ID, undefined));
+		moved(() => AGENT_IDS.clear());
 	});
 });
 
 describe("buttons on hand-off, result and question cards", () => {
-	const cx: DescribeContext = { cols: 100, reduceMotion: false, dark: true, supports: () => true, feature: () => false };
 	const short = ID.slice(-6);
 	const runs: [string, CardAct][] = [];
 	const actions: CardActions = { run: (thread, act) => void runs.push([thread, act]) };
+	const tern = () => setNativeRenderingForTest(true);
+	const terminal = () => setNativeRenderingForTest(false);
 
-	async function render(d: CardDetails, expanded = false, details: unknown = d): Promise<Component> {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
-		const c = cardRenderer(() => tui, actions)(message(details), { expanded }, theme);
-		if (!c) throw new Error("no component");
-		return c;
+	function render(d: CardDetails, expanded = false, details: unknown = d): UiNode {
+		return renderCard(d, { expanded, details, actions });
 	}
 
-	const kids = (n: NativeNode | undefined | null) => (n?.c ?? []).filter((c): c is NativeNode => "k" in c);
+	/** The card, its bar and, in a terminal, its commands: the children of the column that holds them. */
+	const partsOf = (root: UiNode): Tree[] => kids(kids(tree(root))[0]);
 
-	/** `n` and every node below it; a child that is a component (it would draw `rows`) is an error. */
-	function everyNode(n: NativeNode | undefined | null): NativeNode[] {
-		if (!n) return [];
-		return [
-			n,
-			...(n.c ?? []).flatMap(c => {
-				if (!("k" in c)) throw new Error("a component child describes itself as rows");
-				return everyNode(c);
-			}),
-		];
+	/** The card node of a thread card's tree. */
+	function cardOf(root: UiNode): Tree {
+		const found = walk(tree(root)).find(n => n.k === "card");
+		if (!found) throw new Error("no card");
+		return found;
 	}
 
-	const findNode = (n: NativeNode | undefined | null, pred: (n: NativeNode) => boolean) => everyNode(n).find(pred);
+	const headText = (t: Tree): string => spansText(t.p?.head);
+	const statusOf = (t: Tree) => t.p?.status;
 
-	/** The card node of a thread card's description. */
-	function cardOf(c: Component): NativeNode {
-		const card = kids(c.describe?.(cx)).find(n => n.k === "card");
-		if (!card) throw new Error("no card");
-		return card;
-	}
+	/** The `act` a click on the node runs. */
+	const clickOf = (n: UiNode): string => String(n.props().actions?.click);
 
-	const spansText = (s: unknown): string => (typeof s === "string" ? s : Array.isArray(s) ? s.map(x => (isRecord(x) && typeof x.t === "string" ? x.t : "")).join("") : "");
-	const headText = (n: NativeNode): string => spansText(n.p && "head" in n.p ? n.p.head : undefined);
-	const statusOf = (n: NativeNode) => (n.k === "card" ? n.p?.status : undefined);
-	const spanText = (n: NativeNode | undefined): string => (n?.k === "text" ? spansText(n.p?.spans ?? n.p?.text) : "");
-
-	/** The buttons Tern gets under the card's body. */
-	function buttons(c: Component, supports: (kind: string) => boolean = () => true) {
-		const root = c.describe?.({ ...cx, supports });
-		const bar = kids(root ?? undefined).find(n => n.key === "actions");
+	/** The buttons of a card's bar. */
+	function buttons(root: UiNode) {
+		const bar = walk(tree(root)).find(n => n.key === "actions");
 		if (bar?.k !== "row") throw new Error("no action bar");
 		return kids(bar).map(b => {
-			const label = kids(b)[0];
-			return {
-				label: label?.k === "text" ? label.p?.text : undefined,
-				act: String(b.p?.actions?.click),
-				title: b.p?.title,
-				tone: b.p?.tone,
-				role: b.p?.role,
-				key: b.key,
-			};
+			const act = isRecord(b.p?.actions) ? b.p.actions.click : undefined;
+			return { kind: b.k, label: b.k === "button" ? b.p?.text : spanText(kids(b)[0]), act: String(act), title: b.p?.title, tone: b.p?.tone, role: b.p?.role, key: b.key };
 		});
 	}
 
-	test("a hand-off: Respond, Show and Stop, each titled with the command it runs", async () => {
-		const b = buttons(await render(launch()));
+	/** Delivers a click on the button that stands for `act`; an act no button has goes from the card's root. */
+	function click(root: UiNode, act: string): void {
+		const target = nodes(root).find(n => n.props().role === "omp.btn" && clickOf(n) === act) ?? root;
+		deliver(root, target, { type: "action", key: `actions/${act}`, act, mods: [] });
+	}
+
+	test("a hand-off: Respond, Show and Stop, each titled with the command it runs", () => {
+		tern();
+		const b = buttons(render(launch()));
 		expect(b.map(x => x.label)).toEqual(["Respond", "Show", "Stop"]);
 		expect(b.map(x => x.act)).toEqual(["reply", "show", "stop"]);
 		expect(b.map(x => x.title)).toEqual([`/cloud send ${short} <message>`, `/cloud show ${short}`, `/cloud stop ${short}`]);
-		expect(b.every(x => x.role === "omp.btn" && x.tone === undefined)).toBe(true);
+		expect(b.every(x => x.kind === "button" && x.role === "omp.btn" && x.tone === undefined)).toBe(true);
 		expect(b.map(x => x.key)).toEqual(["reply", "show", "stop"]);
 	});
 
-	test("a finished turn: Respond is the accent action, then Pull, Resume and Show; a failed turn offers Respond and Show", async () => {
-		const done = buttons(await render(turnCard()));
+	test("a finished turn: Respond is the accent action, then Pull, Resume and Show; a failed turn offers Respond and Show", () => {
+		tern();
+		const done = buttons(render(turnCard()));
 		expect(done.map(x => x.label)).toEqual(["Respond", "Pull", "Resume", "Show"]);
 		expect(done.map(x => x.tone)).toEqual(["accent", undefined, undefined, undefined]);
 		expect(done.map(x => x.title)).toEqual([`/cloud send ${short} <message>`, `/cloud pull ${short}`, `/cloud resume ${short}`, `/cloud show ${short}`]);
-		const failed = buttons(await render(turnCard({ state: "failed", error: "stopped by owner" })));
+		const failed = buttons(render(turnCard({ state: "failed", error: "stopped by owner" })));
 		expect(failed.map(x => x.act)).toEqual(["reply", "show"]);
 		expect(failed.every(x => x.tone === undefined)).toBe(true);
 	});
 
-	test("a single-choice question lists its options like omp's ask dialog; the bar keeps Other…", async () => {
-		const c = await render(question());
-		const list = findNode(c.describe?.(cx), n => n.k === "list");
+	test("a terminal paints the buttons bracketed with a hit each, and writes out the command each runs; Tern has their titles instead", () => {
+		terminal();
+		const turn = render(turnCard());
+		const text = paint(turn, 100).join("\n");
+		expect(text).toContain("[ Respond ] [ Pull ] [ Resume ] [ Show ]");
+		for (const command of [`/cloud send ${short} <message>`, `/cloud pull ${short}`, `/cloud resume ${short}`, `/cloud show ${short}`]) expect(text).toContain(command);
+		expect(renderBlock(turn, 100, { theme: PLAIN_THEME }).hits?.map(h => h.act)).toEqual(["reply", "pull", "resume", "show"]);
+		expect(paint(render(launch()), 120).join("\n")).toContain(`/cloud watch ${short}`);
+		expect(paint(render(question()), 100).join("\n")).toContain(`/cloud answer ${short}`);
+		expect(paint(render(question({ options: [], recommended: null })), 100).join("\n")).toContain(`/cloud answer ${short} <text>`);
+		tern();
+		expect(JSON.stringify(cardOf(turn))).not.toContain("/cloud pull");
+		expect(walk(tree(turn)).some(n => n.key === "commands")).toBe(false);
+		expect(cardPlain(turnCard()).at(-1)).toBe(`/cloud pull ${short} · /cloud send ${short} <message> · /cloud resume ${short}`);
+		expect(cardContent(question())).toContain(`/cloud answer ${short}`);
+		expect(cardPlain(launch()).at(-1)).toBe(`/cloud watch ${short}`);
+		expect(cardPlain(question()).at(-1)).toBe(`/cloud answer ${short}`);
+	});
+
+	test("a single-choice question lists its options like omp's ask dialog; the bar keeps Other…", () => {
+		tern();
+		const root = render(question());
+		const list = walk(tree(root)).find(n => n.k === "list");
 		expect(list?.p?.role).toBe("omp.ask.options");
 		expect(list?.p?.actions).toEqual({ click: "activate" });
 		const items = kids(list);
 		expect(items.map(i => i.key)).toEqual(["answer|1:1|0", "answer|1:1|1"]);
 		expect(items.map(i => i.p?.role)).toEqual(["omp.ask.option", "omp.ask.option"]);
-		expect(items.map(i => (i.k === "item" ? i.p?.label : undefined))).toEqual([[{ t: "postgres", s: "strong" }], [{ t: "sqlite", s: "strong" }]]);
+		expect(items.map(i => i.p?.label)).toEqual([[{ t: "postgres", s: "strong" }], [{ t: "sqlite", s: "strong" }]]);
 		const [first, second] = items;
-		expect(first?.k === "item" && first.p?.detail).toBe("the production one");
-		expect(first?.k === "item" && first.p?.value).toEqual([{ t: "Recommended" }]);
+		expect(first?.p?.detail).toBe("the production one");
+		expect(first?.p?.value).toEqual([{ t: "Recommended" }]);
 		expect(first?.p?.tone).toBe("accent");
-		expect(second?.k === "item" && second.p?.detail).toBeUndefined();
+		expect(second?.p?.detail).toBeUndefined();
 		expect(second?.p?.tone).toBeUndefined();
-		const b = buttons(c);
-		expect(b.map(x => [x.label, x.act, x.title])).toEqual([["Other…", "answer-other|1:1", `/cloud answer ${short} <text>`]]);
+		expect(buttons(root).map(x => [x.label, x.act, x.title])).toEqual([["Other…", "answer-other|1:1", `/cloud answer ${short} <text>`]]);
 	});
 
-	test("a click on an option answers it; other events, other keys and a multi-choice question's items do nothing", async () => {
+	test("a click on an option answers it; other items, other events and a multi-choice question's items do nothing", () => {
+		tern();
 		runs.length = 0;
-		const ask = await render(question());
-		ask.handleNativeEvent?.({ type: "activate", key: "card/options", item: "answer|1:1|1" });
+		const ask = render(question());
+		const list = nodes(ask).find(n => n.kind === "list");
+		if (!list) throw new Error("no list");
+		deliver(ask, list, { type: "activate", key: "card/options", item: "answer|1:1|1" });
 		expect(runs).toEqual([[ID, { kind: "answer", question: "1:1", option: 1 }]]);
 		runs.length = 0;
-		ask.handleNativeEvent?.({ type: "select", key: "card/options", item: "answer|1:1|1" });
-		ask.handleNativeEvent?.({ type: "activate", key: "card/hint", item: "answer|1:1|1" });
-		ask.handleNativeEvent?.({ type: "activate", key: "card/options", item: "pull" });
-		ask.handleNativeEvent?.({ type: "activate", key: "card/options", item: "answer-other|1:1" });
-		ask.handleNativeEvent?.({ type: "activate", key: "card/options", item: "answer|1:1|x" });
-		const multi = await render(question({ multi: true }));
-		multi.handleNativeEvent?.({ type: "activate", key: "card/options", item: "answer|1:1|0" });
+		deliver(ask, list, { type: "select", key: "card/options", item: "answer|1:1|0" });
+		for (const item of ["pull", "answer-other|1:1", "answer|1:1|x"]) deliver(ask, list, { type: "activate", key: "card/options", item });
 		expect(runs).toEqual([]);
-		const list = findNode(multi.describe?.(cx), n => n.k === "list");
-		expect(list?.p?.actions).toBeUndefined();
-		expect(kids(list).map(i => i.p?.role)).toEqual(["omp.ask.check", "omp.ask.check"]);
+		const multi = render(question({ multi: true }));
+		const multiList = nodes(multi).find(n => n.kind === "list");
+		if (!multiList) throw new Error("no list");
+		deliver(multi, multiList, { type: "activate", key: "card/options", item: "answer|1:1|0" });
+		deliver(multi, multiList, { type: "select", key: "card/options", item: "answer|1:1|0" });
+		expect(runs).toEqual([]);
+		const multiTree = walk(tree(multi)).find(n => n.k === "list");
+		expect(multiTree?.p?.actions).toBeUndefined();
+		expect(kids(multiTree).map(i => i.p?.role)).toEqual(["omp.ask.check", "omp.ask.check"]);
 	});
 
 	describe("a question that is settled", () => {
@@ -1318,200 +1315,233 @@ describe("buttons on hand-off, result and question cards", () => {
 		/** What the watcher records from a refetch: question 1 of turn 1 in a turn in state `turnState`. */
 		const settle = (over: Partial<Question>, turnState: TurnState = "running") => QUESTIONS.settle(ID, [{ id: 1, state: turnState, questions: [askedQuestion({ id: 1, ...over })] }]);
 		const answered = { answeredAt: "2026-10-21T10:00:00Z", answeredBy: "owner" };
+		const radio = (selected: boolean) => PLAIN_THEME.symbols.icon(selected ? "radio.selected" : "radio.unselected");
+		const box = (checked: boolean) => PLAIN_THEME.symbols.icon(checked ? "checkbox.checked" : "checkbox.unchecked");
 
-		test("it goes from pending to done with the answer when the watcher reports it; the options are display-only and the bar is gone", async () => {
-			const c = await render(question());
-			const before = c.describe?.(cx);
-			expect(kids(before).map(n => n.k)).toEqual(["card", "row"]);
-			expect([cardOf(c).p?.tone, statusOf(cardOf(c))]).toEqual(["warning", "pending"]);
-			expect(c.render(100).join("\n")).toContain(`/cloud answer ${short}`);
+		test("it goes from pending to done with the answer when the watcher reports it; the options are display-only and the bar is gone", () => {
+			tern();
+			const root = render(question());
+			const before = root.children()[0];
+			expect(partsOf(root).map(n => n.k)).toEqual(["card", "row"]);
+			expect([cardOf(root).p?.tone, statusOf(cardOf(root))]).toEqual(["warning", "pending"]);
+			expect(paint(root, 100).join("\n")).toContain("[ Other… ]");
 
 			settle({ ...answered, selected: ["postgres"] });
-			const after = c.describe?.(cx);
+			const after = root.children()[0];
 			expect(after).not.toBe(before);
-			expect(c.describe?.(cx)).toBe(after);
-			expect(kids(after).map(n => n.k)).toEqual(["card"]);
-			const card = cardOf(c);
+			expect(root.children()[0]).toBe(after);
+			expect(partsOf(root).map(n => n.k)).toEqual(["card"]);
+			const card = cardOf(root);
 			expect([card.p?.role, statusOf(card), card.p?.tone, headText(card)]).toEqual(["omp.cloud.question", "done", "neutral", `${ID} · turn 1 asked`]);
-			expect(everyNode(after).some(n => n.k === "rows")).toBe(false);
-			const list = findNode(card, n => n.k === "list");
+			expect(walk(tree(root)).some(n => n.k === "rows" || n.k === "canvas")).toBe(false);
+			const list = walk(card).find(n => n.k === "list");
 			expect(list?.p?.actions).toBeUndefined();
-			expect(findNode(card, n => n.key === "hint")).toBeUndefined();
+			expect(walk(card).some(n => n.key === "hint")).toBe(false);
 			expect(kids(list).map(i => i.p?.tone)).toEqual(["accent", undefined]);
-			const answers = findNode(card, n => n.k === "kv");
+			const answers = walk(card).find(n => n.k === "kv");
 			expect(answers?.p?.role).toBe("omp.ask.answers");
-			expect(answers?.k === "kv" && answers.p?.items.map(i => [spansText(i.k), spansText(i.v)])).toEqual([["answer", "postgres"], ["by", "owner"]]);
+			expect(itemsOf(answers).map(i => [spansText(i.k), spansText(i.v)])).toEqual([["answer", "postgres"], ["by", "owner"]]);
 
 			// A click on an option no longer answers.
 			runs.length = 0;
-			c.handleNativeEvent?.({ type: "activate", key: "card/options", item: "answer|1:1|1" });
+			const live = nodes(root).find(n => n.kind === "list");
+			if (!live) throw new Error("no list");
+			deliver(root, live, { type: "activate", key: "card/options", item: "answer|1:1|1" });
+			deliver(root, live, { type: "select", key: "card/options", item: "answer|1:1|1" });
 			expect(runs).toEqual([]);
 
-			// The terminal body matches: the chosen option marked, the answer in place of the command to type.
-			const text = c.render(100).join("\n");
-			expect(text).toContain(`${hostTheme.symbol("status.success")} ${ID} · turn 1 asked`);
-			expect(text).toContain(`${hostTheme.radio.selected} postgres`);
-			expect(text).toContain(`${hostTheme.radio.unselected} sqlite`);
-			expect(text).toContain("answered: postgres (by owner)");
+			// A terminal paints the same: the chosen option marked, the answer in place of the command to type.
+			terminal();
+			const text = paint(root, 100).join("\n");
+			expect(text).toContain(`✓ ${ID} · turn 1 asked`);
+			expect(text).toContain(`${radio(true)} postgres`);
+			expect(text).toContain(`${radio(false)} sqlite`);
+			expect(text).toMatch(/answer\s+postgres/);
+			expect(text).toMatch(/by\s+owner/);
 			expect(text).not.toContain("/cloud answer");
 			expect(cardPlain(question()).join("\n")).toContain("answered: postgres (by owner)");
 		});
 
-		test("a typed answer shows as the answer, a multi-choice one checks every chosen option", async () => {
-			const c = await render(question());
+		test("a typed answer shows as the answer, a multi-choice one checks every chosen option", () => {
+			tern();
+			const root = render(question());
 			settle({ ...answered, answer: "mysql" });
-			const card = cardOf(c);
-			const answers = findNode(card, n => n.k === "kv");
-			expect(answers?.k === "kv" && answers.p?.items.map(i => spansText(i.v))).toEqual(["mysql", "owner"]);
-			expect(kids(findNode(card, n => n.k === "list")).map(i => i.p?.tone)).toEqual([undefined, undefined]);
-			expect(c.render(100).join("\n")).toContain("answered: mysql (by owner)");
+			const card = cardOf(root);
+			expect(itemsOf(walk(card).find(n => n.k === "kv")).map(i => spansText(i.v))).toEqual(["mysql", "owner"]);
+			expect(kids(walk(card).find(n => n.k === "list")).map(i => i.p?.tone)).toEqual([undefined, undefined]);
+			terminal();
+			expect(paint(root, 100).join("\n")).toMatch(/answer\s+mysql/);
 
 			QUESTIONS.clear();
-			const multi = await render(question({ multi: true }));
+			tern();
+			const multi = render(question({ multi: true }));
 			settle({ ...answered, selected: ["postgres", "sqlite"] });
-			const items = kids(findNode(cardOf(multi), n => n.k === "list"));
-			expect(items.map(i => [i.p?.role, i.p?.tone, i.k === "item" && i.p?.icon])).toEqual([["omp.ask.check", "accent", "check"], ["omp.ask.check", "accent", "check"]]);
-			const text = multi.render(100).join("\n");
-			expect(text).toContain(`${hostTheme.checkbox.checked} postgres`);
-			expect(text).toContain(`${hostTheme.checkbox.checked} sqlite`);
-			expect(text).toContain("answered: postgres, sqlite (by owner)");
+			const items = kids(walk(cardOf(multi)).find(n => n.k === "list"));
+			expect(items.map(i => [i.p?.role, i.p?.tone, i.p?.icon])).toEqual([["omp.ask.check", "accent", "check"], ["omp.ask.check", "accent", "check"]]);
+			terminal();
+			const text = paint(multi, 100).join("\n");
+			expect(text).toContain(`${box(true)} postgres`);
+			expect(text).toContain(`${box(true)} sqlite`);
+			expect(text).toMatch(/answer\s+postgres, sqlite/);
 		});
 
-		test("an expired question is cancelled, one whose turn failed is an error, one whose turn was cancelled is cancelled; each says why", async () => {
-			const cases: [Partial<Question>, TurnState, string, Parameters<Theme["symbol"]>[0], string][] = [
-				[{ expired: true }, "running", "cancelled", "status.aborted", "expired without an answer"],
-				[{}, "failed", "error", "status.error", "the turn failed before this was answered"],
-				[{}, "cancelled", "cancelled", "status.aborted", "the turn was cancelled before this was answered"],
+		test("an expired question is cancelled, one whose turn failed is an error, one whose turn was cancelled is cancelled; each says why", () => {
+			const cases: [Partial<Question>, TurnState, string, string, string][] = [
+				[{ expired: true }, "running", "cancelled", "–", "expired without an answer"],
+				[{}, "failed", "error", "✕", "the turn failed before this was answered"],
+				[{}, "cancelled", "cancelled", "–", "the turn was cancelled before this was answered"],
 			];
-			for (const [over, turnState, status, icon, line] of cases) {
+			for (const [over, turnState, status, glyph, line] of cases) {
 				QUESTIONS.clear();
-				const c = await render(question());
+				tern();
+				const root = render(question());
 				settle(over, turnState);
-				const card = cardOf(c);
-				expect<string | undefined>(statusOf(card)).toBe(status);
+				const card = cardOf(root);
+				expect(statusOf(card)).toBe(status);
 				expect(card.p?.tone).toBe("neutral");
-				expect(kids(c.describe?.(cx)).map(n => n.k)).toEqual(["card"]);
-				expect(spanText(findNode(card, n => n.key === "outcome"))).toBe(line);
-				expect(findNode(card, n => n.k === "kv")).toBeUndefined();
-				const text = c.render(100).join("\n");
-				expect(text).toContain(`${hostTheme.symbol(icon)} ${ID} · turn 1 asked`);
+				expect(partsOf(root).map(n => n.k)).toEqual(["card"]);
+				expect(spanText(walk(card).find(n => n.key === "outcome"))).toBe(line);
+				expect(walk(card).some(n => n.k === "kv")).toBe(false);
+				terminal();
+				const text = paint(root, 100).join("\n");
+				expect(text).toContain(`${glyph} ${ID} · turn 1 asked`);
 				expect(text).toContain(line);
 			}
 		});
 
-		test("a hand-off the session has no word on is neutral in both renderers: no status chip, no running claim", async () => {
-			const c = await render(launch());
-			expect([statusOf(cardOf(c)), cardOf(c).p?.tone]).toEqual([undefined, "neutral"]);
-			const [first = ""] = c.render(100);
+		test("a hand-off the session has no word on is neutral in both renderings: no status chip, no running claim", () => {
+			tern();
+			const root = render(launch());
+			expect([statusOf(cardOf(root)), cardOf(root).p?.tone]).toEqual([undefined, "neutral"]);
+			terminal();
+			const [first = ""] = paint(root, 100);
 			expect(first).toContain(`☁ Handed off to ${ID}`);
-			expect(first).not.toMatch(/running|done|failed|cancelled/);
-			expect(first).not.toContain(hostTheme.symbol("status.running"));
-			// A turn of another thread says nothing of the hand-off.
+			expect(first).not.toMatch(/running|done|failed|cancelled|●/);
+			// A turn of another thread says nothing of the hand-off, and leaves its tree as it was.
+			tern();
+			const built = root.children()[0];
 			QUESTIONS.settle("bbbbbbk3x9fa", [{ id: 1, state: "done", questions: [] }]);
-			expect([statusOf(cardOf(c)), cardOf(c).p?.tone]).toEqual([undefined, "neutral"]);
+			expect([statusOf(cardOf(root)), cardOf(root).p?.tone]).toEqual([undefined, "neutral"]);
+			expect(root.children()[0]).toBe(built);
 		});
 
-		test("a hand-off the session sync fetched shows the fetched state at once, without waiting for a watcher refresh, and names a turn past the first", async () => {
-			const c = await render(launch());
-			const node = c.describe?.(cx);
+		test("a hand-off the session sync fetched shows the fetched state at once, without waiting for a watcher refresh, and names a turn past the first", () => {
+			tern();
+			const root = render(launch());
+			const before = root.children()[0];
 			// What the session-start sync does with a thread it fetched: records its turns.
 			QUESTIONS.settle(ID, [{ id: 1, state: "done", questions: [] }, { id: 2, state: "running", questions: [] }]);
-			expect([statusOf(cardOf(c)), cardOf(c).p?.tone]).toEqual(["running", "pending"]);
-			expect(c.describe?.(cx)).not.toBe(node);
-			expect(c.render(100)[0]).toContain(`${hostTheme.symbol("status.running")} Handed off to ${ID}`);
-			expect(c.render(100)[0]).toContain("turn 2 running");
-			expect(headText(cardOf(c))).toContain("turn 2");
+			expect([statusOf(cardOf(root)), cardOf(root).p?.tone]).toEqual(["running", "pending"]);
+			expect(root.children()[0]).not.toBe(before);
+			expect(headText(cardOf(root))).toContain("turn 2");
+			terminal();
+			const [first = ""] = paint(root, 100);
+			expect(first).toContain(`● Handed off to ${ID}`);
+			expect(first).toContain("turn 2 running");
 		});
 
-		test("a hand-off follows its thread's newest turn: a first turn that failed does not make it failed once later turns finished, and the header names the turn", async () => {
-			const c = await render(launch());
+		test("a hand-off follows its thread's newest turn: a first turn that failed does not make it failed once later turns finished, and the header names the turn", () => {
+			tern();
+			const root = render(launch());
 			QUESTIONS.settle(ID, [{ id: 1, state: "failed", questions: [] }]);
-			expect([statusOf(cardOf(c)), cardOf(c).p?.tone]).toEqual(["error", "error"]);
-			expect(c.render(100)[0]).toContain("failed");
-			expect(c.render(100)[0]).not.toContain("turn 1");
-			expect(headText(cardOf(c))).not.toContain("turn");
-			const failed = c.describe?.(cx);
+			expect([statusOf(cardOf(root)), cardOf(root).p?.tone]).toEqual(["error", "error"]);
+			expect(headText(cardOf(root))).not.toContain("turn");
+			terminal();
+			expect(paint(root, 100)[0]).toContain("failed");
+			expect(paint(root, 100)[0]).not.toContain("turn 1");
+			tern();
 			QUESTIONS.settle(ID, [{ id: 1, state: "failed", questions: [] }, { id: 2, state: "failed", questions: [] }, { id: 3, state: "done", questions: [] }]);
-			expect([statusOf(cardOf(c)), cardOf(c).p?.tone]).toEqual(["done", "success"]);
-			expect(c.describe?.(cx)).not.toBe(failed);
-			const header = c.render(100)[0] ?? "";
-			expect(header).toContain(`${hostTheme.symbol("status.success")} Handed off to ${ID}`);
+			expect([statusOf(cardOf(root)), cardOf(root).p?.tone]).toEqual(["done", "success"]);
+			expect(headText(cardOf(root))).toContain("turn 3");
+			terminal();
+			const header = paint(root, 100)[0] ?? "";
+			expect(header).toContain(`✓ Handed off to ${ID}`);
 			expect(header).toContain("turn 3 done");
 			expect(header).not.toContain("failed");
-			expect(headText(cardOf(c))).toContain("turn 3");
 			// A turn that finished earlier than the newest one does not move it back.
+			tern();
 			QUESTIONS.settle(ID, [{ id: 2, state: "failed", questions: [] }]);
-			expect(statusOf(cardOf(c))).toBe("done");
+			expect(statusOf(cardOf(root))).toBe("done");
 		});
 
-		test("a hand-off follows its first turn: running while it runs, then done, failed or cancelled, in both renderers", async () => {
-			const c = await render(launch());
+		test("a hand-off follows its first turn: running while it runs, then done, failed or cancelled, in both renderings; its tree is rebuilt only when the state moved", () => {
+			tern();
+			const root = render(launch());
 			QUESTIONS.settle(ID, [{ id: 1, state: "running", questions: [] }]);
-			const chip = () => [statusOf(cardOf(c)), cardOf(c).p?.tone];
+			const chip = () => [statusOf(cardOf(root)), cardOf(root).p?.tone];
 			expect(chip()).toEqual(["running", "pending"]);
-			const header = () => c.render(100)[0] ?? "";
-			expect(header()).toContain(`${hostTheme.symbol("status.running")} Handed off to ${ID}`);
-			expect(header()).toContain("running");
-			const cases: [TurnState, string, string, Parameters<Theme["symbol"]>[0], string][] = [
-				["queued", "running", "pending", "status.running", "running"],
-				["done", "done", "success", "status.success", "done"],
-				["failed", "error", "error", "status.error", "failed"],
-				["cancelled", "cancelled", "muted", "status.aborted", "cancelled"],
+			const cases: [TurnState, string, string, string, string][] = [
+				["queued", "running", "pending", "●", "running"],
+				["done", "done", "success", "✓", "done"],
+				["failed", "error", "error", "✕", "failed"],
+				["cancelled", "cancelled", "muted", "–", "cancelled"],
 			];
-			for (const [state, status, tone, icon, word] of cases) {
+			for (const [state, status, tone, glyph, word] of cases) {
+				tern();
 				QUESTIONS.settle(ID, [{ id: 1, state, questions: [] }]);
-				expect<(string | undefined)[]>(chip()).toEqual([status, tone]);
-				expect(header()).toContain(`${hostTheme.symbol(icon)} Handed off to ${ID}`);
-				expect(header()).toContain(word);
-				expect(kids(c.describe?.(cx)).map(n => n.k)).toEqual(["card", "row"]);
+				expect(chip()).toEqual([status, tone]);
+				expect(partsOf(root).map(n => n.k)).toEqual(["card", "row"]);
+				terminal();
+				const header = paint(root, 100)[0] ?? "";
+				expect(header).toContain(`${glyph} Handed off to ${ID}`);
+				expect(header).toContain(word);
 			}
-			// The node is rebuilt only when the state moved.
-			const settled = c.describe?.(cx);
-			expect(c.describe?.(cx)).toBe(settled);
+			tern();
+			const settled = root.children()[0];
+			QUESTIONS.settle(ID, [{ id: 1, state: "cancelled", questions: [] }]);
+			expect(root.children()[0]).toBe(settled);
 			QUESTIONS.settle(ID, [{ id: 1, state: "running", questions: [] }]);
-			expect(c.describe?.(cx)).not.toBe(settled);
+			expect(root.children()[0]).not.toBe(settled);
 		});
 
-		test("an open question's options are all unselected, in omp's ask markers; a multi-choice one has unchecked boxes", async () => {
-			const text = (await render(question())).render(100).join("\n");
-			expect(text).toContain(`${hostTheme.radio.unselected} postgres`);
-			expect(text).toContain(`${hostTheme.radio.unselected} sqlite`);
-			expect(text).not.toContain(hostTheme.radio.selected);
-			const multi = (await render(question({ multi: true }))).render(100).join("\n");
-			expect(multi).toContain(`${hostTheme.checkbox.unchecked} postgres`);
-			expect(multi).not.toContain(hostTheme.checkbox.checked);
+		test("an open question's options are all unselected, in omp's ask markers; a multi-choice one has unchecked boxes", () => {
+			terminal();
+			const text = paint(render(question()), 100).join("\n");
+			expect(text).toContain(`${radio(false)} postgres`);
+			expect(text).toContain(`${radio(false)} sqlite`);
+			expect(text).not.toContain(radio(true));
+			const multi = paint(render(question({ multi: true })), 100).join("\n");
+			expect(multi).toContain(`${box(false)} postgres`);
+			expect(multi).not.toContain(box(true));
 		});
 
-		test("every card is a bordered block with a status header in the classic renderer, as omp's own tool cards are", async () => {
-			const box = hostTheme.boxRound;
+		test("every card is a bordered block with a status header in a terminal, as omp's own tool cards are", () => {
+			terminal();
+			const frame = PLAIN_THEME.symbols.box;
 			const cases: [CardDetails, string][] = [
 				[launch(), `☁ Handed off to ${ID}`],
-				[turnCard(), `${hostTheme.symbol("status.success")} ${ID} · turn 2 done: Added Greet`],
-				[turnCard({ state: "failed", error: "boom" }), `${hostTheme.symbol("status.error")} ${ID} · turn 2 failed`],
-				[question(), `${hostTheme.symbol("status.warning")} ${ID} · turn 1 asks (2 questions)`],
-				[updateCard("0.5.1", "notes"), `${hostTheme.symbol("status.success")} omp-cloud 0.5.1 is ready`],
+				[turnCard(), `✓ ${ID} · turn 2 done: Added Greet`],
+				[turnCard({ state: "failed", error: "boom" }), `✕ ${ID} · turn 2 failed`],
+				[question(), `? ${ID} · turn 1 asks (2 questions)`],
+				[updateCard("0.5.1", "notes"), "☁ omp-cloud 0.5.1 is ready"],
 			];
 			for (const [d, header] of cases) {
 				for (const width of [100, 40]) {
-					const lines = (await render(d)).render(width);
-					expect(lines[0]?.startsWith(box.topLeft)).toBe(true);
-					expect(lines.at(-1)?.startsWith(box.bottomLeft)).toBe(true);
-					expect(lines.slice(1, -1).every(l => l.startsWith(box.vertical))).toBe(true);
-					expect(lines.every(l => Bun.stringWidth(l) === width)).toBe(true);
+					const rows = paint(render(d), width);
+					const bottom = rows.findIndex(r => r.startsWith(frame.bottomLeft));
+					expect(rows[0]?.startsWith(frame.topLeft)).toBe(true);
+					expect(bottom).toBeGreaterThan(0);
+					expect(rows.slice(1, bottom).every(r => r.startsWith(frame.vertical))).toBe(true);
+					expect(rows.slice(0, bottom + 1).every(r => Bun.stringWidth(r) === width)).toBe(true);
 				}
-				expect((await render(d)).render(100)[0]).toContain(header);
+				expect(paint(render(d), 100)[0]).toContain(header);
 			}
-			// The metrics ride the header, the way a tool card's do.
-			expect((await render(turnCard())).render(100)[0]).toContain("4m12s · anthropic/claude-sonnet-5-5 · $0.42");
+			// The metrics ride the body's first row.
+			expect(paint(render(turnCard()), 100).join("\n")).toContain("4m12s · anthropic/claude-sonnet-5-5 · $0.42");
 		});
 
-		test("the card heads lead with the agent id the session registered, the thread's name as the description, in both renderers; without one they keep the thread name and id", async () => {
+		test("the card heads lead with the agent id the session registered, the thread's name as the description, in both renderings; without one they keep the thread name and id", () => {
+			tern();
 			const named = { name: "Print greeting to hello file" };
-			const cards: CardDetails[] = [launch(named), turnCard(named), question(named)];
-			const live = await Promise.all(cards.map(d => render(d)));
-			const [launched, turned, asked] = live as [Component, Component, Component];
-			const first = (c: Component) => c.render(120)[0] ?? "";
-			const nativeHead = (c: Component) => headText(cardOf(c));
+			const live = [render(launch(named)), render(turnCard(named)), render(question(named))] as const;
+			const [launched, turned, asked] = live;
+			const first = (root: UiNode) => {
+				terminal();
+				const row = paint(root, 120)[0] ?? "";
+				tern();
+				return row;
+			};
+			const nativeHead = (root: UiNode) => headText(cardOf(root));
 			// No agent id: the thread name and the id.
 			for (const c of live) {
 				expect(first(c)).toContain(`Print greeting to hello file · ${ID}`);
@@ -1530,30 +1560,35 @@ describe("buttons on hand-off, result and question cards", () => {
 			// A turn keeps its own title as the description; the name stands in only when it has none.
 			expect(first(turned)).toContain("PrintGreetingToHelloFile · turn 2 done: Added Greet");
 			expect(nativeHead(turned)).toBe("PrintGreetingToHelloFile · turn 2 done: Added Greet");
-			expect(nativeHead(await render(turnCard({ ...named, title: "" })))).toBe("PrintGreetingToHelloFile · turn 2 done: Print greeting to hello file");
+			expect(nativeHead(render(turnCard({ ...named, title: "" })))).toBe("PrintGreetingToHelloFile · turn 2 done: Print greeting to hello file");
 			expect(nativeHead(asked)).toBe("PrintGreetingToHelloFile · turn 1 asks (2 questions): Print greeting to hello file");
 			// A card with no name has the agent id alone; plain text follows the same rule.
-			expect(nativeHead(await render(question()))).toBe("PrintGreetingToHelloFile · turn 1 asks (2 questions)");
+			expect(nativeHead(render(question()))).toBe("PrintGreetingToHelloFile · turn 1 asks (2 questions)");
 			expect(cardPlain(launch(named))[0]).toBe("☁ Handed off to PrintGreetingToHelloFile: Print greeting to hello file");
 			expect(cardPlain(turnCard(named))[0]).toBe("✓ PrintGreetingToHelloFile · turn 2 done: Added Greet");
 			expect(cardPlain(question(named))[0]).toBe("? PrintGreetingToHelloFile · turn 1 asks (2 questions): Print greeting to hello file");
 			// Another thread's card is untouched; the model's text keeps the thread id it must use.
-			expect(nativeHead(await render(turnCard({ thread: "bbbbbbk3x9fa", name: "" })))).toContain("bbbbbbk3x9fa");
+			expect(nativeHead(render(turnCard({ thread: "bbbbbbk3x9fa", name: "" })))).toContain("bbbbbbk3x9fa");
 			expect(cardContent(turnCard(named))).toContain(`Print greeting to hello file · ${ID}`);
+			// An agent id of another thread leaves the card's tree as it was.
+			const built = launched.children()[0];
+			AGENT_IDS.set("bbbbbbk3x9fa", "Other");
+			expect(launched.children()[0]).toBe(built);
 			// Dropped again (the agent was released): the thread name returns.
 			AGENT_IDS.set(ID, undefined);
 			expect(nativeHead(launched)).toContain(`Print greeting to hello file · ${ID}`);
 		});
 
-		test("a question still open in a running turn stays pending; an answer for another question or thread does not settle it", async () => {
-			const c = await render(question());
+		test("a question still open in a running turn stays pending; an answer for another question or thread does not settle it", () => {
+			tern();
+			const root = render(question());
 			settle({ id: 1 });
 			QUESTIONS.settle("bbbbbbk3x9fa", [{ id: 1, state: "running", questions: [askedQuestion({ id: 1, ...answered })] }]);
 			QUESTIONS.settle(ID, [{ id: 2, state: "running", questions: [askedQuestion({ id: 1, ...answered })] }]);
 			QUESTIONS.settle(ID, [{ id: 1, state: "running", questions: [askedQuestion({ id: 2, ...answered })] }]);
 			expect(QUESTIONS.get(ID, 1, 1)).toBeUndefined();
-			expect(kids(c.describe?.(cx)).map(n => n.k)).toEqual(["card", "row"]);
-			expect(statusOf(cardOf(c))).toBe("pending");
+			expect(partsOf(root).map(n => n.k)).toEqual(["card", "row"]);
+			expect(statusOf(cardOf(root))).toBe("pending");
 		});
 
 		test("the ledger keeps an outcome that did not change and replaces one that did", () => {
@@ -1567,25 +1602,29 @@ describe("buttons on hand-off, result and question cards", () => {
 			expect(QUESTIONS.get(ID, 1, 1)?.selected).toEqual(["postgres"]);
 		});
 
-		test("a card built after the question was settled starts settled", async () => {
+		test("a card built after the question was settled starts settled", () => {
 			settle({ ...answered, selected: ["sqlite"] });
-			const c = await render(question());
-			expect(statusOf(cardOf(c))).toBe("done");
-			expect(c.render(100).join("\n")).toContain("answered: sqlite");
+			tern();
+			const root = render(question());
+			expect(statusOf(cardOf(root))).toBe("done");
+			terminal();
+			expect(paint(root, 100).join("\n")).toMatch(/answer\s+sqlite/);
 		});
 	});
 
-	test("a multi-choice question, or one without options, has the one Answer… button", async () => {
-		const multi = buttons(await render(question({ multi: true })));
+	test("a multi-choice question, or one without options, has the one Answer… button", () => {
+		tern();
+		const multi = buttons(render(question({ multi: true })));
 		expect(multi.map(x => [x.label, x.act, x.tone])).toEqual([["Answer…", "answer-other|1:1", undefined]]);
-		const free = await render(question({ options: [], recommended: null }));
+		const free = render(question({ options: [], recommended: null }));
 		expect(buttons(free).map(x => [x.label, x.act])).toEqual([["Answer…", "answer-other|1:1"]]);
-		expect(findNode(free.describe?.(cx), n => n.k === "list")).toBeUndefined();
+		expect(walk(tree(free)).some(n => n.k === "list")).toBe(false);
 		// The key joins the turn and the question id.
-		expect(buttons(await render(question({ turn: 4, questionId: 9 }))).at(-1)?.act).toBe("answer-other|4:9");
+		expect(buttons(render(question({ turn: 4, questionId: 9 }))).at(-1)?.act).toBe("answer-other|4:9");
 	});
 
-	test("every card kind describes natively: a card with its status, tone and head over the bar, and no rows node at any depth", async () => {
+	test("every card kind is a card with its status, tone and head over the bar, and no rows node at any depth", () => {
+		tern();
 		const cases: [CardDetails, { role: string; status: string | undefined; tone: string; head: string }][] = [
 			[launch(), { role: "omp.cloud.launch", status: undefined, tone: "neutral", head: `☁ Handed off to ${ID}` }],
 			[turnCard(), { role: "omp.cloud.turn", status: "done", tone: "success", head: `${ID} · turn 2 done: Added Greet` }],
@@ -1596,23 +1635,22 @@ describe("buttons on hand-off, result and question cards", () => {
 		];
 		for (const expanded of [false, true]) {
 			for (const [d, want] of cases) {
-				const c = await render(d, expanded);
-				const root = c.describe?.(cx);
-				expect(root?.p?.role).toBe("omp.cloud.card");
-				const nodes = everyNode(root);
-				expect(nodes.some(n => n.k === "rows")).toBe(false);
-				expect(kids(root).map(n => n.k)).toEqual(["card", "row"]);
-				expect(kids(root)[1]?.key).toBe("actions");
-				const card = cardOf(c);
-				expect([card.p?.role, card.k === "card" && card.p?.status, card.p?.tone, headText(card)]).toEqual([want.role, want.status, want.tone, want.head]);
+				const root = render(d, expanded);
+				const inner = kids(tree(root))[0];
+				expect(inner?.p?.role).toBe("omp.cloud.card");
+				expect(walk(tree(root)).some(n => n.k === "rows" || n.k === "canvas")).toBe(false);
+				expect(partsOf(root).map(n => n.k)).toEqual(["card", "row"]);
+				expect(partsOf(root)[1]?.key).toBe("actions");
+				const card = cardOf(root);
+				expect([card.p?.role, card.p?.status, card.p?.tone, headText(card)]).toEqual([want.role, want.status, want.tone, want.head]);
 			}
 		}
 	});
 
-	test("a turn card: metrics, diffstat and push line, the reply as markdown and the events, collapsible with a preview", async () => {
-		const c = await render(turnCard());
-		const card = cardOf(c);
-		expect(card.k === "card" && [card.p?.collapsible, card.p?.collapsed, card.p?.preview]).toEqual([true, true, { lines: 12 }]);
+	test("a turn card: metrics, diffstat and push line, the reply as markdown and the events, collapsible with a preview", () => {
+		tern();
+		const card = cardOf(render(turnCard()));
+		expect([card.p?.collapsible, card.p?.collapsed, card.p?.preview]).toEqual([true, true, { lines: 12 }]);
 		expect(kids(card).map(n => n.key)).toEqual(["metrics", "result", "reply", "events"]);
 		const [metrics, result, reply, events] = kids(card);
 		expect(spanText(metrics)).toBe("4m12s · anthropic/claude-sonnet-5-5 · $0.42");
@@ -1623,117 +1661,61 @@ describe("buttons on hand-off, result and question cards", () => {
 		expect(events?.k === "section" && [events.p?.collapsible, events.p?.collapsed]).toEqual([true, true]);
 		expect(kids(events).map(spanText)).toEqual(["read a.go"]);
 		// Expanded: the card and its events are open.
-		const open = cardOf(await render(turnCard(), true));
-		expect(open.k === "card" && open.p?.collapsed).toBe(false);
-		const openEvents = findNode(open, n => n.key === "events");
-		expect(openEvents?.k === "section" && openEvents.p?.collapsed).toBe(false);
+		const open = cardOf(render(turnCard(), true));
+		expect(open.p?.collapsed).toBe(false);
+		expect(walk(open).find(n => n.key === "events")?.p?.collapsed).toBe(false);
 		// An unpushed result says so; a failed one shows its error where the reply was and has no diffstat.
-		expect(spanText(kids(cardOf(await render(turnCard({ pushed: false })))).find(n => n.key === "result"))).toContain("not pushed");
-		expect(spanText(kids(cardOf(await render(turnCard({ pushed: false, pushError: "denied" })))).find(n => n.key === "result"))).toContain("push failed: denied");
-		const failed = cardOf(await render(turnCard({ state: "failed", error: "spend cap reached", events: [] })));
+		expect(spanText(kids(cardOf(render(turnCard({ pushed: false })))).find(n => n.key === "result"))).toContain("not pushed");
+		expect(spanText(kids(cardOf(render(turnCard({ pushed: false, pushError: "denied" })))).find(n => n.key === "result"))).toContain("push failed: denied");
+		const failed = cardOf(render(turnCard({ state: "failed", error: "spend cap reached", events: [] })));
 		expect(kids(failed).map(n => n.key)).toEqual(["metrics", "reply"]);
-		const reply2 = kids(failed).find(n => n.key === "reply");
-		expect(reply2?.k === "md" && reply2.p?.text).toBe("spend cap reached");
+		expect(kids(failed).find(n => n.key === "reply")?.p?.text).toBe("spend cap reached");
 	});
 
-	test("a turn card with a pull request shows `PR #N <url>` after the result line; without one there is no such node", async () => {
+	test("a turn card with a pull request shows `PR #N <url>` after the result line; without one there is no such node", () => {
+		tern();
 		const url = "https://github.com/o/r/pull/7";
-		const card = cardOf(await render(turnCard({ prUrl: url })));
+		const card = cardOf(render(turnCard({ prUrl: url })));
 		expect(kids(card).map(n => n.key)).toEqual(["metrics", "result", "pr", "reply", "events"]);
 		expect(spanText(kids(card).find(n => n.key === "pr"))).toBe(`PR #7 ${url}`);
-		expect(kids(cardOf(await render(turnCard()))).some(n => n.key === "pr")).toBe(false);
-		const failed = cardOf(await render(turnCard({ state: "failed", error: "x", prUrl: url })));
+		expect(kids(cardOf(render(turnCard()))).some(n => n.key === "pr")).toBe(false);
+		const failed = cardOf(render(turnCard({ state: "failed", error: "x", prUrl: url })));
 		expect(kids(failed).some(n => n.key === "pr")).toBe(false);
 	});
 
-	test("a launch card: the facts as a kv, the files and warnings as sections", async () => {
-		const card = cardOf(await render(launch()));
-		expect(card.k === "card" && [card.p?.collapsible, card.p?.preview]).toEqual([true, { lines: 12 }]);
+	test("a launch card: the facts as a kv, the files and warnings as sections", () => {
+		tern();
+		const card = cardOf(render(launch()));
+		expect([card.p?.collapsible, card.p?.preview]).toEqual([true, { lines: 12 }]);
 		expect(kids(card).map(n => n.key)).toEqual(["facts", "untracked", "withheld", "warnings"]);
 		const facts = kids(card)[0];
-		const items = facts?.k === "kv" ? (facts.p?.items ?? []) : [];
-		expect(items.map(i => (typeof i.k === "string" ? i.k : i.k.map(s => s.t).join("")))).toEqual(["model", "repo", "shipped", "setup", "overlays"]);
-		expect(items[0]?.v).toContain("thinking high");
-		expect(kids(findNode(card, n => n.key === "untracked")).map(spanText)).toEqual(["a.txt", "b.txt", "and 10 more"]);
-		expect(kids(findNode(card, n => n.key === "withheld")).map(spanText)).toEqual([".env.local", "certs/server.pem"]);
-		expect(kids(findNode(card, n => n.key === "warnings")).map(spanText)).toEqual(["conversation is large"]);
-		const bare = cardOf(await render(launch({ untracked: [], untrackedTotal: 0, withheld: [], warnings: [] })));
+		expect(itemsOf(facts).map(i => spansText(i.k))).toEqual(["model", "repo", "shipped", "setup", "overlays"]);
+		expect(String(itemsOf(facts)[0]?.v)).toContain("thinking high");
+		expect(kids(walk(card).find(n => n.key === "untracked")).map(spanText)).toEqual(["a.txt", "b.txt", "and 10 more"]);
+		expect(kids(walk(card).find(n => n.key === "withheld")).map(spanText)).toEqual([".env.local", "certs/server.pem"]);
+		expect(kids(walk(card).find(n => n.key === "warnings")).map(spanText)).toEqual(["conversation is large"]);
+		const bare = cardOf(render(launch({ untracked: [], untrackedTotal: 0, withheld: [], warnings: [] })));
 		expect(kids(bare).map(n => n.key)).toEqual(["facts"]);
 	});
 
-	test("a click on the card's head in Tern is mirrored: the description follows the collapse state, the terminal body follows too", async () => {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
-		const c = cardRenderer(() => tui, actions)(message(turnCard()), { expanded: false }, theme);
-		if (!c) throw new Error("no component");
-		const closed = c.describe?.(cx);
-		expect(c.describe?.(cx)).toBe(closed);
-		c.handleNativeEvent?.({ type: "toggle", key: "card", collapsed: false });
-		const open = c.describe?.(cx);
-		expect(open).not.toBe(closed);
-		expect(kids(open)[0]?.p).toMatchObject({ collapsed: false });
-		expect(c.render(100).join("\n")).toContain("read a.go");
-		// A repeat, a section's toggle and a stranger's key change nothing.
-		c.handleNativeEvent?.({ type: "toggle", key: "card", collapsed: false });
-		c.handleNativeEvent?.({ type: "toggle", key: "card/events", collapsed: true });
-		c.handleNativeEvent?.({ type: "toggle", key: "", collapsed: true });
-		expect(c.describe?.(cx)).toBe(open);
-		c.handleNativeEvent?.({ type: "toggle", key: "card", collapsed: true });
-		expect(kids(c.describe?.(cx))[0]?.p).toMatchObject({ collapsed: true });
-		expect(c.render(100).join("\n")).not.toContain("read a.go");
+	test("a fold of the card reaches the host's own handler, which folds the message; a fold of a section inside it stays in the card", () => {
+		tern();
+		const folds: boolean[] = [];
+		const root = render(turnCard(), true);
+		const host = col(root, {}, undefined, { onToggle: collapsed => void folds.push(collapsed) });
+		const card = nodes(host).find(n => n.kind === "card");
+		const events = nodes(host).find(n => n.key() === "events");
+		if (!card || !events) throw new Error("no card or events section");
+		deliver(host, events, { type: "toggle", key: "card/events", collapsed: true });
+		expect(folds).toEqual([]);
+		deliver(host, card, { type: "toggle", key: "card", collapsed: true });
+		expect(folds).toEqual([true]);
 	});
 
-	test("the terminal keeps the line of commands that Tern has buttons for", async () => {
-		const c = await render(turnCard());
-		expect(JSON.stringify(cardOf(c))).not.toContain("/cloud pull");
-		expect(c.render(100).join("\n")).toContain(`/cloud pull ${short} · /cloud send ${short} <message> · /cloud resume ${short}`);
-		expect(cardPlain(turnCard()).at(-1)).toBe(`/cloud pull ${short} · /cloud send ${short} <message> · /cloud resume ${short}`);
-		expect(cardContent(question())).toContain(`/cloud answer ${short}`);
-		expect(cardPlain(launch()).at(-1)).toBe(`/cloud watch ${short}`);
-		expect(cardPlain(question()).at(-1)).toBe(`/cloud answer ${short}`);
-	});
-
-	test("a terminal that draws no rows or cards gets no description and keeps the body with its line", async () => {
-		const c = await render(turnCard());
-		expect(c.describe?.({ ...cx, supports: kind => kind !== "row" })).toBeNull();
-		expect(c.describe?.({ ...cx, supports: kind => kind !== "card" })).toBeNull();
-		expect(c.render(100).join("\n")).toContain("/cloud pull");
-	});
-
-	test("the same message gets the same component through every theme change and expand toggle; its node changes only with the expansion", async () => {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
-		const renderer = cardRenderer(() => tui, actions);
-		const details = turnCard();
-		const other: Theme = new Proxy(theme, {});
-		const first = renderer(message(details), { expanded: false }, theme);
-		const node = first?.describe?.(cx);
-		expect(node).toBeDefined();
-		expect(first?.render(100).join("\n")).not.toContain("read a.go");
-		expect(renderer(message(details), { expanded: false }, other)).toBe(first);
-		expect(first?.describe?.(cx)).toBe(node);
-		const toggled = renderer(message(details), { expanded: true }, theme);
-		expect(toggled).toBe(first);
-		expect(toggled?.render(100).join("\n")).toContain("read a.go");
-		expect(renderer(message(details), { expanded: true }, other)).toBe(first);
-		// The description follows the expansion too.
-		const opened = first?.describe?.(cx);
-		expect(opened).not.toBe(node);
-		expect(kids(opened)[0]?.p).toMatchObject({ collapsed: false });
-		expect(first?.describe?.(cx)).toBe(opened);
-		// Another message has its own component; a card of another kind of message does not stand in for it.
-		expect(renderer(message(turnCard()), { expanded: false }, theme)).not.toBe(first);
-		// A card of another version is not a card: the host renders its content, whatever the card's kind.
-		for (const v of [CARD_VERSION - 1, CARD_VERSION + 1, undefined]) {
-			expect(renderer(message({ ...turnCard(), v }), { expanded: false }, theme)).toBeUndefined();
-			expect(renderer(message({ ...inventoryCard(whoami(), [], NOW), v }), { expanded: false }, theme)).toBeUndefined();
-		}
-	});
-
-	test("a click runs its act on the card's thread; unknown acts, other events and extra parts are ignored", async () => {
+	test("a click runs its act on the card's thread; unknown acts, other events and extra parts are ignored", () => {
+		tern();
 		runs.length = 0;
-		const click = (c: Component, act: string) => c.handleNativeEvent?.({ type: "action", key: `actions/${act}`, act, mods: [] });
-		const turn = await render(turnCard());
+		const turn = render(turnCard());
 		for (const act of ["reply", "pull", "resume", "show"]) click(turn, act);
 		expect(runs).toEqual([
 			[ID, { kind: "reply" }],
@@ -1742,7 +1724,7 @@ describe("buttons on hand-off, result and question cards", () => {
 			[ID, { kind: "show" }],
 		]);
 		runs.length = 0;
-		const ask = await render(question());
+		const ask = render(question());
 		click(ask, "answer|1:1|1");
 		click(ask, "answer-other|1:1");
 		expect(runs).toEqual([
@@ -1751,38 +1733,41 @@ describe("buttons on hand-off, result and question cards", () => {
 		]);
 		runs.length = 0;
 		for (const act of ["", "frobnicate", "pull|x", "answer", "answer|1:1", "answer|1:1|x", "answer|1:1|-1", "answer|1:1|1|2", "answer-other", "answer-other|1:1|0", "toggle"]) click(ask, act);
-		ask.handleNativeEvent?.({ type: "toggle", key: "", collapsed: true });
-		ask.handleNativeEvent?.({ type: "select", key: "", item: "pull" });
+		deliver(ask, ask, { type: "toggle", key: "", collapsed: true });
+		deliver(ask, ask, { type: "select", key: "", item: "pull" });
 		expect(runs).toEqual([]);
 	});
 
-	test("every button's click comes back as the act it stands for", async () => {
+	test("every button's click comes back as the act it stands for", () => {
+		tern();
 		for (const d of [launch(), turnCard(), turnCard({ state: "failed" }), question(), question({ multi: true })]) {
 			runs.length = 0;
-			const c = await render(d);
-			const b = buttons(c);
-			for (const x of b) c.handleNativeEvent?.({ type: "action", key: `actions/${x.act}`, act: x.act, mods: [] });
+			const root = render(d);
+			const b = buttons(root);
+			for (const x of b) click(root, x.act);
 			expect(runs.map(([thread]) => thread)).toEqual(b.map(() => ID));
 			expect<string[]>(runs.map(([, act]) => act.kind)).toEqual(b.map(x => x.act.split("|")[0] ?? ""));
 		}
 	});
 
-	test("the update card: one accent Restart to update button for no thread, a click runs the update act with an empty thread, the terminal keeps /cloud update", async () => {
+	test("the update card: one accent Restart to update button for no thread, a click runs the update act with an empty thread, a terminal keeps /cloud update", () => {
+		tern();
 		runs.length = 0;
 		const card = updateCard("0.5.1", "## 0.5.1\n- Tern-style updates");
-		const c = await render(card);
-		expect(buttons(c)).toEqual([{ label: "Restart to update", act: "update", title: "/cloud update", tone: "accent", role: "omp.btn", key: "update" }]);
-		c.handleNativeEvent?.({ type: "action", key: "actions/update", act: "update", mods: [] });
-		c.handleNativeEvent?.({ type: "action", key: "actions/update|x", act: "update|x", mods: [] });
+		const root = render(card);
+		expect(buttons(root)).toEqual([{ kind: "button", label: "Restart to update", act: "update", title: "/cloud update", tone: "accent", role: "omp.btn", key: "update" }]);
+		click(root, "update");
+		click(root, "update|x");
 		expect(runs).toEqual([["", { kind: "update" }]]);
-		const native = cardOf(c);
+		const native = cardOf(root);
 		expect(headText(native)).toBe("☁ omp-cloud 0.5.1 is ready");
 		expect(JSON.stringify(native)).not.toContain("/cloud update");
-		expect(native.c?.map(n => ("k" in n ? n.k : "")).sort()).toEqual(["md", "text"]);
-		const terminal = c.render(100).join("\n");
-		expect(terminal).toContain("omp-cloud 0.5.1 is ready");
-		expect(terminal).toContain("Tern-style updates");
-		expect(terminal).toContain("/cloud update");
+		expect(kids(native).map(n => n.k).sort()).toEqual(["md", "text"]);
+		terminal();
+		const text = paint(root, 100).join("\n");
+		expect(text).toContain("omp-cloud 0.5.1 is ready");
+		expect(text).toContain("Tern-style updates");
+		expect(text).toContain("/cloud update");
 	});
 
 	test("the update card reads back as a card, says what it is to the model, and cuts long notes", () => {
@@ -1794,67 +1779,70 @@ describe("buttons on hand-off, result and question cards", () => {
 		expect(cardPlain(updateCard("0.5.1", "")).join("\n")).toBe("☁ omp-cloud 0.5.1 is ready\nDownloaded and verified: restarting the service installs it.\n/cloud update");
 	});
 
-	test("only these cards carry buttons: a list or a notice renders without them", async () => {
-		const inv = await render(inventoryCard(whoami(), [], NOW));
-		expect(inv.describe?.(cx)?.p?.role).toBe("omp.cloud.list");
-		expect(await render(noticeCard("", "help", []))).not.toHaveProperty("handleNativeEvent");
+	test("only these cards carry buttons: a list, a notice and a login render without a click handler", () => {
+		tern();
+		const inv = render(inventoryCard(whoami(), [], NOW));
+		expect(tree(inv).p?.role).toBe("omp.cloud.list");
+		expect(inv.handlers.onAction).toBeUndefined();
+		expect(render(noticeCard("", "help", [])).handlers.onAction).toBeUndefined();
+		expect(render(loginCard({ provider: "openai-codex", url: "", userCode: "", instructions: "x" })).handlers.onAction).toBeUndefined();
 	});
 });
 
 describe("the login card", () => {
 	const URL_LONG = "https://auth.example.com/oauth/authorize?response_type=code&client_id=abc123&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fcallback&scope=openid+profile&state=xyz";
 	const login = (over: Partial<Parameters<typeof loginCard>[0]> = {}) => loginCard({ provider: "openai-codex", url: URL_LONG, userCode: "", instructions: "", ...over });
-	const cx: DescribeContext = { cols: 100, reduceMotion: false, dark: true, supports: () => true, feature: () => false };
 
-	async function tuiOf(): Promise<TuiModule> {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
-		return tui;
-	}
-
-	test("a narrow terminal shows the whole URL: no row is wider than the terminal, the rows joined are the URL, and the link row targets it", async () => {
-		const tui = await tuiOf();
+	test("a narrow terminal shows the whole URL: no row is wider than the terminal, the rows joined are the URL, and the link row targets it", () => {
 		const width = 40;
 		expect(URL_LONG.length).toBeGreaterThan(width * 2);
-		const rows = buildRichCard(login({ instructions: "Sign in, then paste the address the page ends on." }), tui, theme, false).render(width);
-		for (const row of rows) expect(tui.visibleWidth(row)).toBeLessThanOrEqual(width);
-		const label = rows.findIndex(r => r === "URL:");
-		expect(label).toBeGreaterThan(0);
-		expect(rows.slice(label + 1).join("")).toBe(URL_LONG);
+		const rows = paintRaw(renderCard(login({ instructions: "Sign in, then paste the address the page ends on." })), width);
+		const visible = plainRows(rows).map(r => r.trimEnd());
+		for (const row of visible) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(width);
+		const start = visible.findIndex(r => r.startsWith("(https:"));
+		expect(start).toBeGreaterThan(0);
+		expect(visible.slice(start).join("")).toBe(`(${URL_LONG})`);
 		const link = rows.find(r => r.includes("Open the sign-in page"));
 		expect(link).toContain(`;${URL_LONG}\x07Open the sign-in page\x1b]8;;\x07`);
 		expect(link).toMatch(/^\x1b\]8;(id=[^;]*)?;https:/);
-		expect(rows.join("\n")).toContain("Sign in, then paste the address");
+		expect(visible.join("\n")).toContain("Sign in, then paste the address");
 	});
 
-	test("a URL that fits with its label stays on one row; a card without a URL has no link or URL rows", async () => {
-		const tui = await tuiOf();
+	test("a URL that fits stays on the rows of its link; a card without a URL has no link or URL rows", () => {
 		const url = "https://example.com/device";
-		const rows = buildRichCard(login({ url, userCode: "ABCD-1234" }), tui, theme, false).render(80);
-		expect(rows).toContain(`URL: ${url}`);
-		expect(rows.some(r => r.includes("code") && r.includes("ABCD-1234"))).toBe(true);
-		const asked = buildRichCard(login({ url: "", instructions: "Paste the code" }), tui, theme, false);
-		const text = asked.render(80).join("\n");
+		const rows = paintRaw(renderCard(login({ url, userCode: "ABCD-1234" })), 80);
+		const visible = plainRows(rows).join("\n");
+		expect(visible).toContain(`(${url})`);
+		expect(visible).toMatch(/code\s+ABCD-1234/);
+		const asked = renderCard(login({ url: "", instructions: "Paste the code" }));
+		const text = paintRaw(asked, 80).join("\n");
 		expect(text).toContain("Paste the code");
 		expect(text).not.toContain("\x1b]8;");
 		expect(text).not.toContain("URL");
-		expect(JSON.stringify(asked.describe?.(cx))).not.toContain("href");
+		setNativeRenderingForTest(true);
+		expect(JSON.stringify(tree(asked))).not.toContain("href");
 	});
 
-	test("Tern: the link opens the page on click, a copy row carries the whole URL, and the node is kept per card", async () => {
-		const tui = await tuiOf();
-		const view = buildRichCard(login({ userCode: "ABCD-1234", instructions: "Enter the code" }), tui, theme, false);
-		const node = view.describe?.(cx);
-		expect(node?.k).toBe("col");
-		expect(node?.p?.role).toBe("omp.cloud.login");
-		const texts = (node?.c ?? []).filter((c): c is NativeNode => "k" in c && c.k === "text");
-		const open = texts.find(n => n.p?.href === URL_LONG && n.p?.actions?.click === "open");
+	test("Tern: the link opens the page on click, a copy row carries the whole URL, and the code and instructions are there", () => {
+		setNativeRenderingForTest(true);
+		const root = tree(renderCard(login({ userCode: "ABCD-1234", instructions: "Enter the code" })));
+		expect(root.k).toBe("col");
+		expect(root.p?.role).toBe("omp.cloud.login");
+		const texts = kids(root).filter(n => n.k === "text");
+		const open = texts.find(n => n.p?.href === URL_LONG && isRecord(n.p.actions) && n.p.actions.click === "open");
 		expect(open?.p?.title).toBe("Open the sign-in page");
-		const copy = texts.find(n => n.p?.actions?.click === "copy");
+		const copy = texts.find(n => isRecord(n.p?.actions) && n.p.actions.click === "copy");
 		expect(copy?.p?.href).toBe(URL_LONG);
-		expect(copy?.k === "text" ? copy.p?.spans?.map(s => s.t).join("") : undefined).toBe(`URL ${URL_LONG}`);
-		expect(JSON.stringify(node)).toContain("ABCD-1234");
-		expect(view.describe?.(cx)).toBe(node);
+		expect(spansText(copy?.p?.spans)).toBe(`URL ${URL_LONG}`);
+		expect(JSON.stringify(root)).toContain("ABCD-1234");
+		expect(JSON.stringify(root)).toContain("Enter the code");
+	});
+
+	test("a URL that is no web link is shown to copy and never linked", () => {
+		const url = "javascript:alert(1)";
+		expect(plainRows(paintRaw(renderCard(login({ url })), 80)).join("\n")).toContain(`URL ${url}`);
+		setNativeRenderingForTest(true);
+		expect(JSON.stringify(tree(renderCard(login({ url }))))).not.toContain("href");
 	});
 
 	test("a login card reads back as a card, and one with a mistyped field is not", () => {
