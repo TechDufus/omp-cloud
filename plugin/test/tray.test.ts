@@ -1,15 +1,17 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { TerminalNotification } from "@oh-my-pi/pi-tui";
-import { type CardDetails, loadTui } from "../src/cards";
+import type { TerminalNotification } from "@oh-my-pi/pi-tui/driver/notify";
+import type { CardDetails } from "../src/cards";
 import { Deliverer } from "../src/deliver";
 import { Inbox } from "../src/inbox";
 import type { ThreadSummary } from "../src/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { Cloud } from "../src/verbs";
 import { statusText } from "../src/watch";
-import { detail, event, pending, question, summary, turn } from "./builders";
+import { detail, event, pending, question, summary, turn, whoami } from "./builders";
 import { cloudEnv, fakeHost, fakePi, until, type FakeHost, type FakePi } from "./fakes";
 import { cleanup, tmp } from "./helpers";
+import { overlayHost, press } from "./overlay";
+import { paint } from "./ui-tree";
 
 afterEach(cleanup);
 
@@ -47,6 +49,7 @@ beforeAll(() => {
 		async fetch(req) {
 			const p = new URL(req.url).pathname;
 			const T = `/api/v1/threads/${ID}`;
+			if (req.method === "GET" && p === "/api/v1/whoami") return Response.json(whoami({ user: "dev" }));
 			if (req.method === "GET" && p === "/api/v1/threads") return Response.json({ threads: state.listed });
 			if (req.method === "GET" && p === T) return state.gone ? Response.json({ error: "no such thread" }, { status: 404 }) : Response.json(state.detail);
 			if (req.method === "GET" && p === `${T}/events`) {
@@ -450,26 +453,14 @@ describe("the footer status", () => {
 
 describe("the hub's open key", () => {
 	test("posts the thread's latest finished turn as a card, marks the thread read and closes the hub", async () => {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
 		state.detail = finished();
 		const opened: unknown[] = [];
-		const custom = (async (factory: (...a: unknown[]) => unknown, options: unknown) => {
-			opened.push(options);
-			const { promise, resolve } = Promise.withResolvers<unknown>();
-			const hub = (await factory({ requestRender() {} }, { fg: (_c: string, t: string) => t, bold: (t: string) => t }, {}, resolve)) as {
-				refresh(): Promise<void>;
-				handleInput(d: string): void;
-				dispose(): void;
-			};
-			await hub.refresh();
-			hub.handleInput("o");
-			const result = await promise;
-			hub.dispose();
-			return result;
-		}) as never;
+		const custom = overlayHost(async view => {
+			// The hub lists the thread once its first refresh landed.
+			await until(() => paint(view, 120).join("\n").includes("Fix greeting bug"));
+			press(view, "o");
+		}, opened);
 		const r = await setup({ hostOpts: { mode: "tui", custom } });
-		r.cloud.setTui(tui);
 		// An entry from a turn that finished while the user worked elsewhere.
 		state.detail = working();
 		await follow(r);
@@ -479,7 +470,7 @@ describe("the hub's open key", () => {
 
 		await r.cloud.handle("", r.host.host as never);
 
-		expect(opened).toHaveLength(1);
+		expect(opened).toEqual([{ overlay: true }]);
 		expect(r.pi.sent).toHaveLength(1);
 		const card = r.pi.sent[0]?.message.details as CardDetails;
 		expect(card).toMatchObject({ kind: "turn", thread: ID, turn: 1, state: "done", reply: "All done.\nSee the tests." });
@@ -488,24 +479,12 @@ describe("the hub's open key", () => {
 	});
 
 	test("a thread with no finished turn says so and posts nothing", async () => {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
 		const script = ["o", "q"];
-		const custom = (async (factory: (...a: unknown[]) => unknown) => {
-			const { promise, resolve } = Promise.withResolvers<unknown>();
-			const hub = (await factory({ requestRender() {} }, { fg: (_c: string, t: string) => t, bold: (t: string) => t }, {}, resolve)) as {
-				refresh(): Promise<void>;
-				handleInput(d: string): void;
-				dispose(): void;
-			};
-			await hub.refresh();
-			hub.handleInput(script.shift() ?? "q");
-			const result = await promise;
-			hub.dispose();
-			return result;
-		}) as never;
+		const custom = overlayHost(async view => {
+			await until(() => paint(view, 120).join("\n").includes("Fix greeting bug"));
+			press(view, script.shift() ?? "q");
+		});
 		const r = await setup({ hostOpts: { mode: "tui", custom } });
-		r.cloud.setTui(tui);
 		state.detail = detail({ id: ID, name: "Fix greeting bug", title: "Add Greet", phase: "idle", turns: [] });
 		await r.cloud.handle("", r.host.host as never);
 		expect(r.pi.sent).toEqual([]);

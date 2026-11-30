@@ -3,7 +3,7 @@ import { chmod, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CloudClient } from "../src/api";
-import { CARD_VERSION, loadTui, type CardDetails } from "../src/cards";
+import { CARD_VERSION, type CardDetails } from "../src/cards";
 import { readConfig, resolveConnection } from "../src/config";
 import { readConnectionFile, writeConnectionFile, type PairedConnection } from "../src/connection";
 import { isRecord } from "../src/guards";
@@ -13,6 +13,7 @@ import { Cloud } from "../src/verbs";
 import { detail, summary, whoami } from "./builders";
 import { cloudEnv, fakeHost, fakePi, until, type FakeHost, type FakeHostOptions, type FakePi } from "./fakes";
 import { cleanup, FAST_RETRY, tmp } from "./helpers";
+import { overlayHost, press } from "./overlay";
 import { deviceToken, fakeTls, makeCert, pairingCode, pairingService, PAIRING_DEVICE, stopFakeServers, type FakeTls, type SeenRequest, type TestCert } from "./tls";
 
 let cert: TestCert;
@@ -685,20 +686,11 @@ describe("/cloud pair", () => {
 		});
 	}
 
-	/** A host `custom` that builds the overlay, lets it poll once, sends `keys` and resolves with what `done` got. */
-	function overlayHost(keys: string[], seen: unknown[] = []): FakeHostOptions["custom"] {
-		return (async (
-			factory: (...a: unknown[]) => unknown,
-			options: unknown,
-		) => {
-			seen.push(options);
-			const { promise, resolve } = Promise.withResolvers<unknown>();
-			const pair = (await factory({ requestRender() {} }, { fg: (_c: string, t: string) => t, bold: (t: string) => t }, {}, resolve)) as { handleInput(d: string): void; dispose(): void };
-			for (const k of keys) pair.handleInput(k);
-			const result = await promise;
-			pair.dispose();
-			return result;
-		}) as never;
+	/** A host `custom` that builds the overlay, presses `keys` on it and resolves with what `done` got. */
+	function pairHost(keys: string[], seen: unknown[] = []): FakeHostOptions["custom"] {
+		return overlayHost(view => {
+			for (const k of keys) press(view, k);
+		}, seen);
 	}
 
 	test("without an interactive UI it refuses before creating an offer", async () => {
@@ -732,22 +724,18 @@ describe("/cloud pair", () => {
 
 	test("a service without a remote section says how to add one", async () => {
 		const svc = ownerService(() => Response.json({ error: "remote access is not configured" }, { status: 404 }));
-		const tui = await loadTui();
-		const r = await rig(`url: ${svc.origin}\ntoken: tok\n`, {}, { mode: "tui", custom: overlayHost([]) });
-		r.cloud.setTui(tui);
+		const r = await rig(`url: ${svc.origin}\ntoken: tok\n`, {}, { mode: "tui", custom: pairHost([]) });
 		await run(r, "pair");
 		expect(notes(r)).toContain("remote section");
 	});
 
 	test("the overlay opens, Esc cancels the offer, and the code appears in no note, card or model-visible text", async () => {
 		const svc = ownerService();
-		const tui = await loadTui();
 		const opened: unknown[] = [];
-		const r = await rig(`url: ${svc.origin}\ntoken: tok\n`, {}, { mode: "tui", custom: overlayHost(["\x1b"], opened) });
-		r.cloud.setTui(tui);
+		const r = await rig(`url: ${svc.origin}\ntoken: tok\n`, {}, { mode: "tui", custom: pairHost(["escape"], opened) });
 		await run(r, "pair");
 
-		expect(opened).toEqual([{ overlay: true, overlayOptions: { anchor: "center", width: "92%", maxHeight: "92%", minWidth: 60 } }]);
+		expect(opened).toEqual([{ overlay: true }]);
 		await until(() => svc.seen.some(s => s.method === "DELETE"));
 		expect(svc.seen.filter(s => s.method === "DELETE").map(s => s.path)).toContain(`/api/v1/pairing/offers/${OFFER.id}`);
 		expect(r.host.notes).toEqual([["☁ pairing cancelled", "info"]]);
@@ -758,9 +746,7 @@ describe("/cloud pair", () => {
 
 	test("a host that never builds the overlay gets the offer cancelled and the refusal", async () => {
 		const svc = ownerService();
-		const tui = await loadTui();
 		const r = await rig(`url: ${svc.origin}\ntoken: tok\n`, {}, { mode: "tui", custom: (async () => undefined) as never });
-		r.cloud.setTui(tui);
 		await run(r, "pair");
 		expect(notes(r)).toContain("needs omp's interactive UI");
 		expect(svc.seen.filter(s => s.method === "DELETE")).toHaveLength(1);

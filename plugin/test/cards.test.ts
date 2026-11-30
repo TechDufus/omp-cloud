@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { Component, DescribeContext, NativeNode, Theme } from "@oh-my-pi/pi-tui";
-import { initThemeSync, theme as hostTheme } from "@oh-my-pi/pi-tui/theme/theme";
+import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
+import { computed, isUiNode, setNativeRenderingForTest, type UiEvent, type UiNode } from "@oh-my-pi/pi-tui";
+import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import {
 	AGENT_IDS,
 	CARD_EVENTS_MAX,
@@ -11,17 +16,15 @@ import {
 	lastActive,
 	NOTICE_BODY_MAX,
 	asCard,
-	buildRichCard,
 	cardContent,
 	cardEvents,
 	cardPlain,
 	cardRenderer,
 	inventoryCard,
-	loadTui,
 	loginCard,
+	nativeInventory,
 	noticeCard,
 	patternProviders,
-	PlainCard,
 	QUESTIONS,
 	questionCard,
 	threadLabel,
@@ -31,14 +34,15 @@ import {
 	type InventoryCard,
 	type LaunchCard,
 	type QuestionCard,
-	type TuiModule,
 	type TurnCard,
 	updateCard,
 } from "../src/cards";
 import { isRecord } from "../src/guards";
 import { normalizeRemote, repoKey, repoLabel } from "../src/repo-key";
 import type { Question, TurnState } from "../src/types";
+import { col, type TspSpan } from "../src/ui";
 import { event, metrics, pending, question as askedQuestion, summary, whoami } from "./builders";
+import { byRole, paint, tree, walk, type Tree } from "./ui-tree";
 
 const ID = "aaaaaak3x9fa";
 
@@ -116,6 +120,59 @@ const question = (over: Partial<QuestionCard> = {}): QuestionCard => ({
 const NOW = Date.parse("2026-10-19T10:00:00Z");
 
 const NO_ACTIONS: CardActions = { run() {} };
+
+/** pi-tui's host flag that a Tern terminal draws the nodes: off (a plain terminal) unless a test turns it on. */
+afterEach(() => setNativeRenderingForTest(false));
+
+const kids = (t: Tree | undefined): Tree[] => t?.c ?? [];
+
+const spansOf = (t: Tree | undefined): TspSpan[] => {
+	if (t?.k !== "text") throw new Error(`expected a text node, got ${t?.k}`);
+	const spans = t.p?.spans;
+	return Array.isArray(spans) ? spans : [];
+};
+
+const spansText = (s: unknown): string => (typeof s === "string" ? s : Array.isArray(s) ? s.map(x => (isRecord(x) && typeof x.t === "string" ? x.t : "")).join("") : "");
+
+/** What a text node reads as: its spans or its text. */
+const spanText = (t: Tree | undefined): string => (t?.k === "text" ? spansText(t.p?.spans ?? t.p?.text) : "");
+
+/** The `items` of a `kv` node. */
+const itemsOf = (t: Tree | undefined): { k: unknown; v: unknown }[] => {
+	const items = t?.p?.items;
+	return Array.isArray(items) ? items : [];
+};
+
+const plain = (text: string): string => text;
+
+/** What a message renderer is handed besides the message: the colorless theme. */
+const theme: ExtensionTheme = { ...PLAIN_THEME, bold: plain, italic: plain, underline: plain, strikethrough: plain, inverse: plain };
+
+function message(details: unknown) {
+	return { role: "custom" as const, customType: "omp-cloud", content: "[cloud] x", display: true, details, timestamp: 0 };
+}
+
+/** `built` and every node below it. */
+function nodes(built: UiNode): UiNode[] {
+	return [built, ...built.children().flatMap(nodes)];
+}
+
+/** `built` painted at `width` the way a terminal with OSC 8 hyperlinks paints it, escapes kept. */
+function paintRaw(built: UiNode, width: number): readonly string[] {
+	return renderBlock(built, width, { env: staticEnvironment(PLAIN_THEME, { hyperlinks: true }) }).rows;
+}
+
+/** Delivers `ev` the way a backend does: to `target` and up through its ancestors in `root`, until one has a handler. */
+function deliver(root: UiNode, target: UiNode, ev: UiEvent): boolean {
+	return bubbleEvent(pathTo([root], target), ev);
+}
+
+/** The node the card renderer builds for `d` (or for `options.details` in its place), the way the host asks for it. */
+function renderCard(d: CardDetails, options: { expanded?: boolean; details?: unknown; actions?: CardActions } = {}): UiNode {
+	const built = cardRenderer(options.actions ?? NO_ACTIONS)(message(options.details ?? d), { expanded: options.expanded ?? false }, theme);
+	if (!isUiNode(built)) throw new Error("the renderer built no node");
+	return built;
+}
 
 describe("asCard", () => {
 	test("accepts card details and rejects other shapes", () => {
@@ -441,8 +498,7 @@ describe("inventoryCard", () => {
 	});
 });
 
-describe("the list card in a terminal", () => {
-	const cx = (dark: boolean): DescribeContext => ({ cols: 100, reduceMotion: false, dark, supports: () => true, feature: () => false });
+describe("the list card", () => {
 	const APP = "https://github.com/org/app.git";
 	const repo = (remoteURL: string) => ({ name: "app", remoteURL, baseRef: "main", localBranch: "main" });
 	const pushedResult = { branch: "omp-cloud/bbbbbbq9w8e7", head: "0123456789", base: "main", filesChanged: 2, insertions: 31, deletions: 4, pushed: true, pushError: "", pushRef: "omp-cloud/bbbbbbq9w8e7", updatedAt: "" };
@@ -464,32 +520,13 @@ describe("the list card in a terminal", () => {
 		return inventoryCard(who, [waiting, pushed, other, ...filler], NOW, over.current === false ? undefined : "github.com/org/app");
 	}
 
-	async function describeOf(d: InventoryCard, dark = true): Promise<NativeNode> {
-		const tui = await loadTui();
-		expect(tui).toBeDefined();
-		if (!tui) throw new Error("the host pi-tui is required");
-		const node = buildRichCard(d, tui, theme, false).describe?.(cx(dark));
-		if (!node) throw new Error("the list card does not describe itself");
-		return node;
-	}
+	const listOf = (d: InventoryCard): Tree => tree(nativeInventory(d));
 
-	function kids(n: NativeNode | undefined): NativeNode[] {
-		return (n?.c ?? []).filter((c): c is NativeNode => "k" in c);
-	}
-
-	function spansOf(n: NativeNode | undefined): { t: string; s?: string }[] {
-		if (n?.k !== "text") throw new Error(`expected a text node, got ${n?.k}`);
-		return [...(n.p?.spans ?? [])];
-	}
-
-	function tilesOf(section: NativeNode | undefined): NativeNode[] {
+	function tilesOf(section: Tree | undefined): Tree[] {
 		const tiles = kids(section)[0];
 		if (tiles?.k !== "row") throw new Error("no tiles row");
 		return kids(tiles);
 	}
-
-	/** The node of a tile's child with this role. */
-	const byRole = (tile: NativeNode | undefined, role: string) => kids(tile).find(n => n.p?.role === role);
 
 	const used = metrics({
 		usage: { inputTokens: 12_000, outputTokens: 3_000, cacheReadTokens: 120_000, cacheWriteTokens: 4_000, cost: 0.42 },
@@ -511,50 +548,11 @@ describe("the list card in a terminal", () => {
 			NOW,
 		);
 
-	async function tileOf(d: InventoryCard): Promise<NativeNode> {
-		const [tile] = tilesOf(kids(await describeOf(d))[2]);
+	function tileOf(d: InventoryCard): Tree {
+		const [tile] = tilesOf(kids(listOf(d))[2]);
 		if (!tile) throw new Error("no tile");
 		return tile;
 	}
-
-	test("Tern: header, facts, then a section per repository holding an agent node per thread", async () => {
-		const root = await describeOf(card());
-		expect(root.k).toBe("col");
-		expect(root.p?.role).toBe("omp.cloud.list");
-		const [header, facts, ...sections] = kids(root);
-		expect(kids(root).map(n => n.k)).toEqual(["row", "kv", "section", "section"]);
-
-		if (header?.k !== "row") throw new Error("no header row");
-		const [title, ...badges] = kids(header);
-		expect(spansOf(title)).toEqual([
-			{ t: "☁ omp-cloud", s: "accent strong" },
-			{ t: "  ada", s: "muted" },
-		]);
-		// Working accent, waiting warning, idle neutral; the empty failed count and the starting count are left out.
-		expect(badges.map(b => (b.k === "badge" ? [b.p?.text, b.p?.tone] : []))).toEqual([
-			["2 working", "accent"],
-			["1 waiting", "warning"],
-			["3 idle", "neutral"],
-		]);
-
-		if (facts?.k !== "kv") throw new Error("no facts");
-		expect(facts.p?.layout).toBe("inline");
-		expect(facts.p?.items.map(i => i.k)).toEqual(["runs", "fallback", "omp", "VMs"]);
-
-		const [current, other] = sections;
-		if (current?.k !== "section" || other?.k !== "section") throw new Error("no sections");
-		// This repository's group is open and marked; the others start collapsed.
-		expect(current.p).toMatchObject({ collapsible: true, collapsed: false });
-		expect(JSON.stringify(current.p?.head)).toContain("org/app");
-		expect(JSON.stringify(current.p?.head)).toContain("2 threads");
-		expect(JSON.stringify(current.p?.head)).toContain("this repo");
-		expect(other.p).toMatchObject({ collapsible: true, collapsed: true });
-		expect(JSON.stringify(other.p?.head)).toContain("org/other");
-		expect(JSON.stringify(other.p?.head)).not.toContain("this repo");
-		expect(kids(current).map(n => n.k)).toEqual(["row", "col"]);
-		expect(kids(other).map(n => n.k)).toEqual(["row"]);
-		expect(tilesOf(current).map(n => n.key)).toEqual(["aaaaaak3x9fa", "bbbbbbq9w8e7"]);
-	});
 
 	test("lastActive is compact and static: now, minutes, hours, days, then a short date past a week", () => {
 		const ago = (ms: number) => new Date(NOW - ms).toISOString();
@@ -571,232 +569,263 @@ describe("the list card in a terminal", () => {
 		expect(lastActive(ago(-MIN), NOW)).toBe("");
 	});
 
-	test("Tern: each repository holds omp's job tiles, a tile per thread keyed by its id, toned by its state", async () => {
-		const [, , current, other] = kids(await describeOf(card()));
-		expect(kids(current)[0]?.p).toMatchObject({ role: "omp.job.tiles", wrap: true });
-		const [waiting, pushed] = tilesOf(current);
-		const [starting] = tilesOf(other);
-		for (const t of [waiting, pushed, starting]) {
-			expect(t?.k).toBe("col");
-			expect(t?.p?.role).toBe("omp.job.tile");
-		}
-		expect([waiting?.key, pushed?.key, starting?.key]).toEqual(["aaaaaak3x9fa", "bbbbbbq9w8e7", "cccccc000003"]);
-		// Running is accent, a finished thread success.
-		expect([waiting?.p?.tone, pushed?.p?.tone, starting?.p?.tone]).toEqual(["accent", "success", "accent"]);
-		// The title of a task tile is the job id: the title's words in CamelCase for a thread with no name.
-		expect(spansOf(kids(byRole(waiting, "omp.job.tile.head"))[1])).toEqual([{ t: "AddGreet" }]);
-	});
+	describe("in Tern", () => {
+		const tern = () => setNativeRenderingForTest(true);
 
-	test("Tern: a tile's body is the thread's stage when nothing is charted", async () => {
-		const [, , current, other] = kids(await describeOf(card()));
-		const [waiting, pushed] = tilesOf(current);
-		const [starting] = tilesOf(other);
-		expect(spansOf(byRole(waiting, "omp.job.tile.lead"))).toEqual([{ t: "? Which database should I use?" }]);
-		expect(spansOf(byRole(pushed, "omp.job.tile.lead"))).toEqual([{ t: "Fix flake" }]);
-		expect(spansOf(byRole(starting, "omp.job.tile.lead"))).toEqual([{ t: "starting" }]);
-	});
+		test("header, facts, then a section per repository holding a tile per thread", () => {
+			tern();
+			const root = listOf(card());
+			expect(root.k).toBe("col");
+			expect(root.p?.role).toBe("omp.cloud.list");
+			const [header, facts, ...sections] = kids(root);
+			expect(kids(root).map(n => n.k)).toEqual(["row", "kv", "section", "section"]);
 
-	test("Tern: a list card is history: a running thread's clock stands at its age when listed, a finished one's at the time it worked; none without metrics", async () => {
-		const [, , current] = kids(await describeOf(card()));
-		const clock = (t: NativeNode | undefined) => kids(byRole(t, "omp.job.tile.head")).find(n => n.k === "elapsed")?.p;
-		expect(clock(tilesOf(current)[0])).toEqual({ age: 5 * 60_000, stopped: 5 * 60_000, format: "short" });
-		expect(clock(tilesOf(current)[1])).toBeUndefined();
-		expect(clock(await tileOf(one()))).toEqual({ age: 252_000, stopped: 252_000, format: "short" });
-	});
+			const [title, ...badges] = kids(header);
+			expect(spansOf(title)).toEqual([
+				{ t: "☁ omp-cloud", s: "accent strong" },
+				{ t: "  ada", s: "muted" },
+			]);
+			// Working accent, waiting warning, idle neutral; the empty failed count and the starting count are left out.
+			expect(badges.map(b => (b.k === "badge" ? [b.p?.text, b.p?.tone] : []))).toEqual([
+				["2 working", "accent"],
+				["1 waiting", "warning"],
+				["3 idle", "neutral"],
+			]);
 
-	test("Tern: a waiting thread shows its question and how to answer it under its repository's tiles", async () => {
-		const [, , current, other] = kids(await describeOf(card()));
-		const asks = kids(current).slice(1);
-		expect(asks.map(n => n.key)).toEqual(["ask-aaaaaak3x9fa"]);
-		const [question, answer] = kids(asks[0]);
-		expect(spansOf(question)).toEqual([{ t: "Which database should I use?", s: "warning" }]);
-		expect(question?.p).toMatchObject({ wrap: "word" });
-		expect(spansOf(answer)).toEqual([{ t: "/cloud answer k3x9fa", s: "dim" }]);
-		expect(kids(asks[0])).toHaveLength(2);
-		// Nothing else asks.
-		expect(kids(other)).toHaveLength(1);
-		// Waiting without a question text still says how to answer.
-		const bare = kids(kids(await describeOf(one({ phase: "waiting" })))[2]).slice(1);
-		expect(bare.map(n => kids(n).map(c => spansOf(c)[0]?.t))).toEqual([["/cloud answer k3x9fa"]]);
-	});
+			expect(facts?.p?.layout).toBe("inline");
+			expect(itemsOf(facts).map(i => i.k)).toEqual(["runs", "fallback", "omp", "VMs"]);
 
-	test("Tern: a thread with metrics draws omp's figure, chart and stats; its name is the job id and the short id stays in the stats", async () => {
-		const tile = await tileOf(one());
-		expect(spansOf(kids(byRole(tile, "omp.job.tile.head"))[1])).toEqual([{ t: "FixLoginRedirect" }]);
-		const figure = spansOf(byRole(tile, "omp.job.tile.figure"));
-		expect(figure.map(s => s.t).join("")).toBe("context 10% ▲ 5K");
-		const chart = byRole(tile, "omp.job.tile.chart");
-		if (chart?.k !== "chart") throw new Error("no chart");
-		// omp draws a spark block as columns.
-		expect(chart.p).toMatchObject({ kind: "bars", min: 0, max: 200_000 });
-		expect(chart.p?.series?.map(s => s.value)).toEqual([8_000, 15_000, 20_000]);
-		const stats = spansOf(byRole(tile, "omp.job.tile.stats"))
-			.map(s => s.t)
-			.join("");
-		expect(stats).toBe("cost $0.42 · tokens 19K · requests 7 · tools 19 · turns 3 · id k3x9fa");
-		// The stage is the quiet last line.
-		expect(spansOf(byRole(tile, "omp.job.tile.stage"))).toEqual([{ t: "Fix the login redirect loop", s: "dim" }]);
-	});
+			const [current, other] = sections;
+			// This repository's group is open and marked; the others start collapsed.
+			expect(current?.p).toMatchObject({ collapsible: true, collapsed: false });
+			expect(JSON.stringify(current?.p?.head)).toContain("org/app");
+			expect(JSON.stringify(current?.p?.head)).toContain("2 threads");
+			expect(JSON.stringify(current?.p?.head)).toContain("this repo");
+			expect(other?.p).toMatchObject({ collapsible: true, collapsed: true });
+			expect(JSON.stringify(other?.p?.head)).toContain("org/other");
+			expect(JSON.stringify(other?.p?.head)).not.toContain("this repo");
+			expect(kids(current).map(n => n.k)).toEqual(["row", "col"]);
+			expect(kids(other).map(n => n.k)).toEqual(["row"]);
+			expect(tilesOf(current).map(n => n.key)).toEqual(["aaaaaak3x9fa", "bbbbbbq9w8e7"]);
+		});
 
-	test("Tern: a service that sent no metrics: a tile with the stage as its body, no figure, chart or stats, and the card still renders", async () => {
-		const tile = await tileOf(one({ metrics: null, activity: null }));
-		expect(kids(tile).map(n => n.p?.role)).toEqual(["omp.job.tile.head", "omp.job.tile.lead"]);
-		const root = await describeOf(one({ metrics: null }));
-		const badges = kids(kids(root)[0]).map(n => (n.k === "badge" ? n.p?.text : ""));
-		expect(badges.some(t => String(t).includes("listed"))).toBe(false);
-		expect(cardPlain(one({ metrics: null })).join("\n")).not.toMatch(/ctx|\$/);
-		expect(cardContent(one({ metrics: null }))).not.toMatch(/ctx|\$|listed cost/);
-	});
+		test("each repository holds omp's job tiles, a tile per thread keyed by its id, toned by its state", () => {
+			tern();
+			const [, , current, other] = kids(listOf(card()));
+			expect(kids(current)[0]?.p).toMatchObject({ role: "omp.job.tiles", wrap: true });
+			const [waiting, pushed] = tilesOf(current);
+			const [starting] = tilesOf(other);
+			for (const t of [waiting, pushed, starting]) {
+				expect(t?.k).toBe("col");
+				expect(t?.p?.role).toBe("omp.job.tile");
+			}
+			expect([waiting?.key, pushed?.key, starting?.key]).toEqual(["aaaaaak3x9fa", "bbbbbbq9w8e7", "cccccc000003"]);
+			// Running is accent, a finished thread success.
+			expect([waiting?.p?.tone, pushed?.p?.tone, starting?.p?.tone]).toEqual(["accent", "success", "accent"]);
+			// The title of a task tile is the job id: the title's words in CamelCase for a thread with no name.
+			expect(spansOf(byRole(waiting!, "omp.job.tile.title"))).toEqual([{ t: "AddGreet" }]);
+		});
 
-	test("Tern: an archived thread is a completed tile whose stage says it is archived and how to restore it", async () => {
-		const tile = await tileOf(one({ metrics: null, archivedAt: new Date(2026, 9, 8, 12).toISOString() }));
-		expect(tile.p?.tone).toBe("success");
-		expect(spansOf(byRole(tile, "omp.job.tile.lead"))).toEqual([{ t: "archived Oct 8 · the next message restores it" }]);
-	});
+		test("a tile's body is the thread's stage when nothing is charted", () => {
+			tern();
+			const [, , current, other] = kids(listOf(card()));
+			const [waiting, pushed] = tilesOf(current);
+			const [starting] = tilesOf(other);
+			expect(spansOf(byRole(waiting!, "omp.job.tile.lead"))).toEqual([{ t: "? Which database should I use?" }]);
+			expect(spansOf(byRole(pushed!, "omp.job.tile.lead"))).toEqual([{ t: "Fix flake" }]);
+			expect(spansOf(byRole(starting!, "omp.job.tile.lead"))).toEqual([{ t: "starting" }]);
+		});
 
-	test("Tern: a running tool shows in a live thread's stage", async () => {
-		const tile = await tileOf(one({ phase: "working", metrics: null, activity: { kind: "tool", text: "bash: bun test", at: "2026-10-19T09:59:00Z" } }));
-		expect(spansOf(byRole(tile, "omp.job.tile.lead"))).toEqual([{ t: "» bash: bun test" }]);
-	});
+		test("a list card is history: a running thread's clock stands at its age when listed, a finished one's at the time it worked; none without metrics", () => {
+			tern();
+			const [, , current] = kids(listOf(card()));
+			const clock = (t: Tree | undefined) => walk(byRole(t!, "omp.job.tile.head")!).find(n => n.k === "elapsed")?.p;
+			expect(clock(tilesOf(current)[0])).toEqual({ age: 5 * 60_000, stopped: 5 * 60_000, format: "short" });
+			expect(clock(tilesOf(current)[1])).toBeUndefined();
+			expect(clock(tileOf(one()))).toEqual({ age: 252_000, stopped: 252_000, format: "short" });
+		});
 
-	describe("the hover card of a tile", () => {
-		const detailsOf = (tile: NativeNode) => {
-			const details = tile.p?.hovercard?.c?.at(-1);
-			if (details?.k !== "kv") throw new Error("no details");
-			return Object.fromEntries(details.p?.items.map(i => [String(i.k), String(i.v)]) ?? []);
-		};
+		test("a waiting thread shows its question and how to answer it under its repository's tiles", () => {
+			tern();
+			const [, , current, other] = kids(listOf(card()));
+			const asks = kids(current).slice(1);
+			expect(asks.map(n => n.key)).toEqual(["ask-aaaaaak3x9fa"]);
+			const [question, answer] = kids(asks[0]);
+			expect(spansOf(question)).toEqual([{ t: "Which database should I use?", s: "warning" }]);
+			expect(question?.p).toMatchObject({ wrap: "word" });
+			expect(spansOf(answer)).toEqual([{ t: "/cloud answer k3x9fa", s: "dim" }]);
+			expect(kids(asks[0])).toHaveLength(2);
+			// Nothing else asks.
+			expect(kids(other)).toHaveLength(1);
+			// Waiting without a question text still says how to answer.
+			const bare = kids(kids(listOf(one({ phase: "waiting" })))[2]).slice(1);
+			expect(bare.map(n => kids(n).map(c => spansOf(c)[0]?.t))).toEqual([["/cloud answer k3x9fa"]]);
+		});
 
-		test("holds omp's whole widget, then the details", async () => {
-			const tile = await tileOf(one());
-			const hovercard = tile.p?.hovercard;
-			expect(hovercard?.k).toBe("col");
-			expect(hovercard?.p).toMatchObject({ role: "omp.cloud.hovercard" });
-			expect(hovercard?.c?.map(n => n.p?.role)).toEqual(["omp.job.widget", undefined]);
-			expect(detailsOf(tile)).toEqual({
-				title: "Fix the login redirect loop",
-				id: "aaaaaak3x9fa",
-				repo: "org/app",
-				model: "anthropic/claude-sonnet-5-5 · high",
-				created: "2d ago",
-				active: "1h ago",
-				state: "VM kept",
+		test("a thread with metrics draws omp's figure, chart and stats; its name is the job id and the short id stays in the stats", () => {
+			tern();
+			const tile = tileOf(one());
+			expect(spansOf(byRole(tile, "omp.job.tile.title"))).toEqual([{ t: "FixLoginRedirect" }]);
+			const figure = spansOf(byRole(tile, "omp.job.tile.figure"));
+			expect(figure.map(s => s.t).join("")).toBe("context 10% ▲ 5K");
+			const chart = byRole(tile, "omp.job.tile.chart");
+			if (chart?.k !== "chart") throw new Error("no chart");
+			// omp draws a spark block as columns.
+			expect(chart.p).toMatchObject({ kind: "bars", min: 0, max: 200_000 });
+			const series = chart.p?.series;
+			expect(Array.isArray(series) ? series.map(s => s.value) : undefined).toEqual([8_000, 15_000, 20_000]);
+			const stats = spansOf(byRole(tile, "omp.job.tile.stats"))
+				.map(s => s.t)
+				.join("");
+			expect(stats).toBe("cost $0.42 · tokens 19K · requests 7 · tools 19 · turns 3 · id k3x9fa");
+			// The stage is the quiet last line.
+			expect(spansOf(byRole(tile, "omp.job.tile.stage"))).toEqual([{ t: "Fix the login redirect loop", s: "dim" }]);
+		});
+
+		test("a service that sent no metrics: a tile with the stage as its body, no figure, chart or stats, and the card still renders", () => {
+			tern();
+			const tile = tileOf(one({ metrics: null, activity: null }));
+			expect(kids(tile).map(n => n.p?.role)).toEqual(["omp.job.tile.head", "omp.job.tile.lead"]);
+			const badges = kids(kids(listOf(one({ metrics: null })))[0]).map(n => (n.k === "badge" ? n.p?.text : ""));
+			expect(badges.some(t => String(t).includes("listed"))).toBe(false);
+			expect(cardPlain(one({ metrics: null })).join("\n")).not.toMatch(/ctx|\$/);
+			expect(cardContent(one({ metrics: null }))).not.toMatch(/ctx|\$|listed cost/);
+		});
+
+		test("an archived thread is a completed tile whose stage says it is archived and how to restore it", () => {
+			tern();
+			const tile = tileOf(one({ metrics: null, archivedAt: new Date(2026, 9, 8, 12).toISOString() }));
+			expect(tile.p?.tone).toBe("success");
+			expect(spansOf(byRole(tile, "omp.job.tile.lead"))).toEqual([{ t: "archived Oct 8 · the next message restores it" }]);
+		});
+
+		test("a running tool shows in a live thread's stage", () => {
+			tern();
+			const tile = tileOf(one({ phase: "working", metrics: null, activity: { kind: "tool", text: "bash: bun test", at: "2026-10-19T09:59:00Z" } }));
+			expect(spansOf(byRole(tile, "omp.job.tile.lead"))).toEqual([{ t: "» bash: bun test" }]);
+		});
+
+		describe("the hover card of a tile", () => {
+			interface Prop {
+				k: string;
+				p?: Record<string, unknown>;
+				c?: Prop[];
+			}
+			const hovercardOf = (tile: Tree): Prop | undefined => (isRecord(tile.p?.hovercard) ? (tile.p.hovercard as unknown as Prop) : undefined);
+			const detailsOf = (tile: Tree) => {
+				const details = hovercardOf(tile)?.c?.at(-1);
+				if (details?.k !== "kv") throw new Error("no details");
+				const items = details.p?.items;
+				return Object.fromEntries((Array.isArray(items) ? items : []).map(i => [String(i.k), String(i.v)]));
+			};
+
+			test("holds omp's whole widget, then the details", () => {
+				tern();
+				const tile = tileOf(one());
+				const hovercard = hovercardOf(tile);
+				expect(hovercard?.k).toBe("col");
+				expect(hovercard?.p).toMatchObject({ role: "omp.cloud.hovercard" });
+				expect(hovercard?.c?.map(n => n.p?.role)).toEqual(["omp.job.widget", undefined]);
+				expect(detailsOf(tile)).toEqual({
+					title: "Fix the login redirect loop",
+					id: "aaaaaak3x9fa",
+					repo: "org/app",
+					model: "anthropic/claude-sonnet-5-5 · high",
+					created: "2d ago",
+					active: "1h ago",
+					state: "VM kept",
+				});
 			});
 		});
 
-		test("names the branch, the changes and where it was pushed; a running thread has a VM; an archived one has none", async () => {
-			const result = { branch: "omp-cloud/aaaaaak3x9fa", head: "0123456789", base: "main", filesChanged: 2, insertions: 31, deletions: 4, pushed: true, pushError: "", pushRef: "bots/x", updatedAt: "" };
-			expect(detailsOf(await tileOf(one({ result })))).toMatchObject({ branch: "omp-cloud/aaaaaak3x9fa", changes: "+31 −4 · 2 files", pushed: "pushed to bots/x" });
-			expect(detailsOf(await tileOf(one({ phase: "working" })))).toMatchObject({ state: "VM running" });
-			const archived = detailsOf(await tileOf(one({ archivedAt: new Date(2026, 9, 8, 12).toISOString() })));
-			expect(archived.state).toBe("archived Oct 8 · no VM, the next message restores it");
-			// A thread the cloud runs on its fallback model names none.
-			expect(detailsOf(await tileOf(one({ model: "", thinking: "" })))).not.toHaveProperty("model");
+		test("with no current repository every group starts open", () => {
+			tern();
+			const sections = kids(listOf(card({ current: false }))).filter(n => n.k === "section");
+			expect(sections.map(s => s.p?.collapsed)).toEqual([false, false]);
 		});
 
-		test("without metrics there is no widget, only the details", async () => {
-			const tile = await tileOf(one({ metrics: null }));
-			expect(tile.p?.hovercard?.c?.map(n => n.k)).toEqual(["kv"]);
+		test("a fold of a repository's section stays in the card: it never reaches the host's handler, which would rebuild the card", () => {
+			tern();
+			const folds: boolean[] = [];
+			const host = col(nativeInventory(card()), {}, undefined, { onToggle: collapsed => void folds.push(collapsed) });
+			const section = nodes(host).find(n => n.kind === "section");
+			if (!section) throw new Error("no section");
+			expect(deliver(host, section, { type: "toggle", key: "x", collapsed: false })).toBe(true);
+			expect(folds).toEqual([]);
+		});
+
+		test("no threads says so; the overflow ends in a '+N more · /cloud' footer", () => {
+			tern();
+			const empty = kids(listOf(inventoryCard(whoami(), [], NOW)));
+			expect(empty.map(n => n.k)).toEqual(["row", "kv", "text"]);
+			expect(spansOf(empty[2])).toEqual([{ t: "no threads yet", s: "dim" }]);
+
+			const long = card({ extra: 40 });
+			expect(long.more).toBe(13);
+			const last = kids(listOf(long)).at(-1);
+			expect(last && spansOf(last)).toEqual([{ t: "+13 more · /cloud", s: "dim" }]);
+		});
+
+		test("the header adds what the listed threads cost together", () => {
+			tern();
+			const second = summary({ id: "bbbbbbq9w8e7", metrics: metrics({ usage: { ...used.usage, cost: 0.08 } }), repo: repo(APP), lastActivityAt: "2026-10-19T08:00:00Z" });
+			const d = inventoryCard(whoami(), [summary({ id: "aaaaaak3x9fa", metrics: used, repo: repo(APP) }), second], NOW);
+			const [, ...badges] = kids(kids(listOf(d))[0]);
+			expect(badges.map(b => (b.k === "badge" ? b.p?.text : ""))).toContain("$0.50 listed");
 		});
 	});
 
-	test("Tern: with no current repository every group starts open", async () => {
-		const sections = kids(await describeOf(card({ current: false }))).filter(n => n.k === "section");
-		expect(sections.map(s => (s.k === "section" ? s.p?.collapsed : undefined))).toEqual([false, false]);
+	describe("in a terminal", () => {
+		test("each repository's threads show as omp's job tiles with the question or result under them, this repo marked, and the overflow footer", () => {
+			const text = paint(nativeInventory(card({ extra: 40 })), 120).join("\n");
+			expect(text).toContain("☁ omp-cloud  ada");
+			expect(text).toContain("org/app · 30 threads  this repo");
+			expect(text).toContain("AddGreet");
+			expect(text).toContain("? Which database should I use?");
+			expect(text).toContain("/cloud answer k3x9fa");
+			expect(text).toContain("omp-cloud/bbbbbbq9w8e7 · +31 −4");
+			expect(text).toContain("+13 more · /cloud");
+		});
+
+		test("the tiles stack, one under another: a terminal cannot wrap a row of them", () => {
+			const [, , current] = kids(listOf(card()));
+			expect(kids(current)[0]).toMatchObject({ k: "col", p: { role: "omp.job.tiles" } });
+		});
+
+		test("every repository's group is open: a terminal has no way to open a fold of the card", () => {
+			const sections = kids(listOf(card())).filter(n => n.k === "section");
+			expect(sections.map(s => s.p?.collapsed)).toEqual([false, false]);
+			expect(paint(nativeInventory(card()), 100).join("\n")).toContain("OtherWork");
+		});
+
+		test("a thread's tile lines carry its name, context meter, stats, archive note and age", () => {
+			const text = paint(nativeInventory(one()), 120).join("\n");
+			expect(text).toContain("FixLoginRedirect");
+			expect(text).toContain("10%");
+			expect(text).toContain("cost $0.42");
+			expect(text).toContain("id k3x9fa");
+			expect(text).toContain("Fix the login redirect loop");
+			expect(text).toContain("$0.42 listed");
+			// A named thread's title is its own row too, and an archived one says so.
+			const parked = paint(nativeInventory(one({ metrics: null, archivedAt: new Date(2026, 9, 8, 12).toISOString() })), 120).join("\n");
+			expect(parked).toContain("archived Oct 8 · the next message restores it");
+			// Without metrics the tile is its stage alone.
+			expect(paint(nativeInventory(one({ metrics: null })), 120).join("\n")).not.toMatch(/cost|ctx/);
+		});
+
+		test("a thread whose latest turn failed reads as failed", () => {
+			const latest = { id: 3, state: "failed" as const, title: "", reply: "", error: "spend cap reached", completedAt: "" };
+			const text = paint(nativeInventory(one({ latest })), 120).join("\n");
+			expect(text).toContain("✕");
+			expect(text).toContain("spend cap reached");
+		});
 	});
 
-	test("Tern: no threads says so; the overflow ends in a '+N more · /cloud' footer", async () => {
-		const empty = kids(await describeOf(inventoryCard(whoami(), [], NOW)));
-		expect(empty.map(n => n.k)).toEqual(["row", "kv", "text"]);
-		expect(spansOf(empty[2])).toEqual([{ t: "no threads yet", s: "dim" }]);
-
-		const long = card({ extra: 40 });
-		expect(long.more).toBe(13);
-		const last = kids(await describeOf(long)).at(-1);
-		expect(last && spansOf(last)).toEqual([{ t: "+13 more · /cloud", s: "dim" }]);
-	});
-
-	test("Tern: the same card gives the terminal the same node until its appearance changes", async () => {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
+	test("no rendering calls the fallback model the default", () => {
 		const d = card();
-		const view = buildRichCard(d, tui, theme, false);
-		const first = view.describe?.(cx(true));
-		expect(first).toBeDefined();
-		expect(view.describe?.(cx(true))).toBe(first);
-		// A re-render of the same message builds a new view but hands over the node it already described.
-		expect(buildRichCard(d, tui, theme, false).describe?.(cx(true))).toBe(first);
-		expect(view.describe?.(cx(false))).not.toBe(first);
-	});
-
-	test("pi-tui: each repository's threads show as omp's job tiles with the question or result under them, this repo marked, and the overflow footer", async () => {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
-		const text = buildRichCard(card({ extra: 40 }), tui, theme, false).render(120).join("\n");
-		expect(text).toContain("☁ omp-cloud · ada");
-		expect(text).toContain("org/app · 30 threads · this repo");
-		expect(text).toContain("? AddGreet");
-		expect(text).toContain("? Which database should I use?");
-		expect(text).toContain("/cloud answer k3x9fa");
-		expect(text).toContain("omp-cloud/bbbbbbq9w8e7 · +31 −4");
-		expect(text).toContain("+13 more · /cloud");
-	});
-
-	test("no rendering calls the fallback model the default", async () => {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
-		const d = card();
-		const seen = [
-			cardContent(d),
-			cardPlain(d).join("\n"),
-			buildRichCard(d, tui, theme, false).render(120).join("\n"),
-			JSON.stringify(await describeOf(d)),
-		];
+		const seen = [cardContent(d), cardPlain(d).join("\n"), paint(nativeInventory(d), 120).join("\n"), JSON.stringify(listOf(d))];
 		for (const text of seen) expect(text).not.toMatch(/default/i);
 		expect(seen[0]).toContain("fallback for requests that name none");
-	});
-
-	test("pi-tui: a thread's tile lines carry its name, context meter, stats, archive note and age", async () => {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
-		const text = buildRichCard(one(), tui, theme, false).render(120).join("\n");
-		expect(text).toContain("FixLoginRedirect");
-		expect(text).toContain("10%");
-		expect(text).toContain("cost $0.42");
-		expect(text).toContain("id k3x9fa");
-		expect(text).toContain("Fix the login redirect loop");
-		expect(text).toContain("listed cost $0.42");
-		// A named thread's title is its own row too, and an archived one says so.
-		const parked = buildRichCard(one({ metrics: null, archivedAt: new Date(2026, 9, 8, 12).toISOString() }), tui, theme, false).render(120).join("\n");
-		expect(parked).toContain("archived Oct 8 · the next message restores it");
-		// Without metrics the tile is its stage alone.
-		expect(buildRichCard(one({ metrics: null }), tui, theme, false).render(120).join("\n")).not.toMatch(/cost|ctx/);
-	});
-
-	test("the header adds what the listed threads cost together", async () => {
-		const second = summary({ id: "bbbbbbq9w8e7", metrics: metrics({ usage: { ...used.usage, cost: 0.08 } }), repo: repo(APP), lastActivityAt: "2026-10-19T08:00:00Z" });
-		const d = inventoryCard(whoami(), [summary({ id: "aaaaaak3x9fa", metrics: used, repo: repo(APP) }), second], NOW);
-		const [, ...badges] = kids(kids(await describeOf(d))[0]);
-		expect(badges.map(b => (b.k === "badge" ? b.p?.text : ""))).toContain("$0.50 listed");
-	});
-
-	test("a thread whose latest turn failed reads as failed in the tile, its hover card and the terminal lines", async () => {
-		const latest = { id: 3, state: "failed" as const, title: "", reply: "", error: "spend cap reached", completedAt: "" };
-		const d = one({ latest });
-		const tile = await tileOf(d);
-		expect(tile.p?.tone).toBe("error");
-		expect(spansOf(byRole(tile, "omp.job.tile.stage"))).toEqual([{ t: "spend cap reached", s: "dim" }]);
-		const details = tile.p?.hovercard?.c?.at(-1);
-		if (details?.k !== "kv") throw new Error("no details");
-		expect(details.p?.items[0]).toMatchObject({ k: "failed", v: "spend cap reached" });
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
-		const text = buildRichCard(d, tui, theme, false).render(120).join("\n");
-		expect(text).toContain("✕");
-		expect(text).toContain("spend cap reached");
-		// A completed latest turn is not a failure.
-		const fine = await tileOf(one({ latest: { ...latest, state: "done", error: "" } }));
-		expect(fine.p?.tone).toBe("success");
-		expect(JSON.stringify(fine.p?.hovercard)).not.toContain("failed");
 	});
 
 	describe("names and metrics in the plain and model-visible text", () => {

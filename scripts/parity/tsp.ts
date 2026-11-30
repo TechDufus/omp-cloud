@@ -1,16 +1,18 @@
 /**
- * Reads a TSP record (`PI_TUI_TSP_RECORD`, one JSON object per line: `{t, dir, verb, params, body}`), replays its frames
- * through omp's own reference applier and answers the parity questions:
+ * Reads a TSP record (`record.jsonl`, one JSON object per line: `{t, dir, verb, body}`; {@link FakeTern} writes it, it being
+ * the terminal that receives omp's messages), replays its frames through the harness's reference applier
+ * ({@link TspDocument}) and answers the parity questions:
  *
- * - {@link Replay.rows}: every `rows` node (omp's fallback for a component without `describe()`; Tern marks it `fallback`)
- *   with the surface, the frame, the ancestors it sits under and its text, classified as omp-cloud's or not;
+ * - {@link Replay.rows}: every `rows` node with the surface, the frame, the ancestors it sits under and its text, classified
+ *   as omp-cloud's or not. omp 19 sends a `rows` node for a `canvas` node and for a rows object (`{ render(width) }`): pre-painted
+ *   ANSI the terminal cannot restyle, lay out or make interactive. A plugin surface that draws one has not described its content;
  * - {@link Replay.views}: every job view omp draws, at its richest moment: a tile (`omp.job.tile`) or a widget
  *   (`omp.job.widget`), with the roles and node kinds under it, the job it shows (a cloud job's or a native one's) and
  *   where it sits (the wait card, the jobs pill's hovercard, the `/jobs` sheet, the cloud hub).
  */
 import { TSP_KINDS, type TspFrame, type TspNode } from "@oh-my-pi/pi-wire";
-import { TspDocument } from "@oh-my-pi/pi-tui/native/apply";
 import { isRecord } from "../../src/guards";
+import { TspDocument } from "./document";
 
 export interface TspRecord {
 	t: number;

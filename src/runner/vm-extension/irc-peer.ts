@@ -131,19 +131,33 @@ function hasRegistryShape(value: unknown): value is RegistryLike {
 	return isRecord(value) && typeof value.get === "function" && typeof value.register === "function";
 }
 
-/** The session-shaped object omp's registry, bus and `wait` tool call for a peer: every member they read, none of them throwing. */
-function peerSession(deliver: (message: IrcMessage) => void): Record<string, unknown> {
+/** The session-shaped object omp's registry, bus, `wait` tool and `memory://` lookup call for a peer: every member they read, none of them throwing. */
+function peerSession(id: string, deliver: (message: IrcMessage) => void): Record<string, unknown> {
 	return {
 		isStreaming: false,
-		runStartedAt: 0,
+		// Between runs omp's registry reads `undefined`: the peer never has one open.
+		runStartedAt: undefined,
+		ircWakesPending: false,
+		hasPendingWake: false,
 		messages: [],
+		sessionFile: undefined,
+		// `memory://` matches every registered session by its session id, cwd and file; the peer has none of its own.
+		sessionManager: {
+			getSessionId: () => id,
+			getCwd: () => process.cwd(),
+			getSessionFile: () => undefined,
+			getArtifactsDir: () => null,
+		},
 		deliverIrcMessage: async (message: IrcMessage): Promise<"injected"> => {
 			deliver(message);
 			return "injected";
 		},
-		drainPendingIrcInboxMessages: () => [],
+		hasQueuedIrcFrom: () => false,
+		hasIrcInterrupts: () => false,
+		emitIrcRelayObservation: () => {},
 		waitForIrcReplies: async () => {},
 		subscribe: () => () => {},
+		subscribeRunState: () => () => {},
 		abort: async () => {},
 		dispose: async () => {},
 	};
@@ -185,7 +199,7 @@ export function installIrcPeer(pi: ExtensionAPI, host: IrcPeerHost): void {
 
 	const register = (id: string, displayName: string, description: string): void => {
 		if (registry.get(id) !== undefined) return;
-		registry.register({ id, displayName, kind: "sub", session: peerSession(emit), status: "idle", activity: description });
+		registry.register({ id, displayName, kind: "sub", session: peerSession(id, emit), status: "idle", activity: description });
 	};
 
 	pi.on("session_start", (_event, ctx) => {

@@ -1,8 +1,7 @@
 /** Wire types of the omp-cloud API (`docs/api.md`) and the host surface the extension needs. */
 
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { ExtensionUIContext, Settings } from "@oh-my-pi/pi-coding-agent";
-import type { Component, Theme, TUI } from "@oh-my-pi/pi-tui";
+import type { ExtensionUIContext, ExtensionUiFactory, Settings } from "@oh-my-pi/pi-coding-agent";
 
 // ---------------------------------------------------------------------------
 // Cloud API responses (every field is always present; absent values are null, "", 0, false or [])
@@ -672,12 +671,8 @@ export type NotifyType = "info" | "warning" | "error";
 
 export interface HostUi {
 	notify(message: string, type?: NotifyType): void;
-	/** Lines, or a component factory (TUI only; RPC hosts accept lines). */
-	setWidget(
-		key: string,
-		content: string[] | ((tui: TUI, theme: Theme) => Component & { dispose?(): void }) | undefined,
-		options?: { placement?: "aboveEditor" | "belowEditor" },
-	): void;
+	/** Lines, or a view factory returning pi-tui nodes or a rows object (TUI only; RPC hosts accept lines). */
+	setWidget(key: string, content: string[] | ExtensionUiFactory | undefined, options?: { placement?: "aboveEditor" | "belowEditor" }): void;
 	setStatus(key: string, text: string | undefined): void;
 	confirm(title: string, message: string): Promise<boolean>;
 	/** Present in every real host; absent only in test doubles that never prompt. */

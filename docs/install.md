@@ -19,7 +19,7 @@ omp-cloud has two roles, and each is set up once:
 - **The server** is the machine that runs vibemon, the auth broker and gateway, the omp-cloud service and the VMs. The other docs call it the service host. `install.sh` runs there, once, and sets up only that machine, including the plugin in that machine's omp. It is often a remote box (a homelab server, or a VM with nested KVM): from the machine you work on, run the installer over ssh, `ssh -t user@host 'curl -fsSL https://omp-cloud.techdufus.com/install.sh | sh'`.
 - **A device** is a machine you run omp on and type `/cloud` in. The server is one: setup installed the plugin there and wrote its `config.yml`, so `/cloud` reaches the service on loopback. Every other device (a laptop, a second workstation) needs the plugin installed on it and one pairing: [Other machines](#other-machines).
 
-`install.sh` runs only on the server. Any other device needs only omp 18.12.3 or newer, the plugin and one pairing; the requirements below are the server's.
+`install.sh` runs only on the server. Any other device needs only omp 19.3.0 or newer, the plugin and one pairing; the requirements below are the server's.
 
 ## Other machines
 
@@ -44,7 +44,7 @@ The device reaches the server on TCP 8443, which setup never opens: see [Firewal
 - **systemd** as PID 1, with a reachable user manager (`systemctl --user show-environment` works). A container usually has neither.
 - **Internet access** to GitHub (the release, vibemon), omp's build service (`build.stencil.so`, where the VM template installs omp from) and Docker's registry (`registry-1.docker.io`, the template's base image). The preflight checks that these three answer and only warns when one does not, because a proxy or mirror may still serve them; an unreachable host shows up later as a failed download. Installing a missing omp also needs `omp.sh`.
 - **Disk and RAM.** At least 30 GiB free under `/var/lib` (VM templates, snapshots and every thread's VM) and 8 GiB of RAM or more, shared by the sandboxes. Both are warnings, not blockers.
-- **omp** on the host: Tern's managed install first, else the first `omp` on `PATH` (or in `~/.local/bin`). A missing omp is installed with omp's own installer (`curl -fsSL https://omp.sh/install | sh`, as your user, after you agree to the plan). An omp older than the one this release is built against (18.12.3) fails the check with `omp update` as the fix.
+- **omp** on the host: Tern's managed install first, else the first `omp` on `PATH` (or in `~/.local/bin`). A missing omp is installed with omp's own installer (`curl -fsSL https://omp.sh/install | sh`, as your user, after you agree to the plan). An omp older than the one this release is built against (19.3.0) fails the check with `omp update` as the fix.
 - **Tools** setup installs from your distribution's packages (apt, dnf or pacman) when missing: `ip`, `iptables`, `iptables-restore`, `ip6tables-restore`, `mkfs.ext4`, `e2fsck`, `resize2fs`, `curl`, `tar`, `sha256sum`, `flock`, `timeout`, `git`, `udevadm` (udev, which creates the group `kvm` and gives it `/dev/kvm`).
 - **Free ports** 3000, 7946, 7947 (vibemon), 4000 (gateway), 8765 (broker), 8080, 8081 and 8443 (the service). A port already held by omp-cloud's own units passes; anything else listening there is reported. `10.254.254.1` must be free too: setup puts it on a dummy device, `ompsvc0`, which is how sandboxes reach the host.
 
@@ -57,7 +57,7 @@ grep -E -c 'vmx|svm' /proc/cpuinfo      # must be above 0
 
 `/dev/kvm` existing is necessary but not always enough: a nested guest can die at its first entry although `/dev/kvm` is present. If setup fails at `health.template` or `omp-cloud doctor` keeps reporting the VM template as not built (`journalctl --user -u omp-cloud -f` shows why), suspect nested KVM and use a bare-metal host or a hypervisor that supports it.
 
-An omp of 18.12.3 or newer is needed wherever you run the plugin. An older omp cannot load it: the plugin then registers only a `/cloud` command (its description starts `omp-cloud could not load:`) and a startup notice (`☁ omp-cloud needs omp 18.12.3 or newer; this omp is <version> (<path>) and cannot load it (<error>) …`) that say so. A newer omp that fails to load it gets the same two, naming the error and saying to update omp-cloud (`omp plugin upgrade`) or report it. Check which `omp` your shell runs (`which omp`, `omp --version`). `omp-cloud doctor` finds either case (`plugin.loads`, below).
+An omp of 19.3.0 or newer is needed wherever you run the plugin. An older omp cannot load it: the plugin then registers only a `/cloud` command (its description starts `omp-cloud could not load:`) and a startup notice (`☁ omp-cloud needs omp 19.3.0 or newer; this omp is <version> (<path>) and cannot load it (<error>) …`) that say so. A newer omp that fails to load it gets the same two, naming the error and saying to update omp-cloud (`omp plugin upgrade`) or report it. Check which `omp` your shell runs (`which omp`, `omp --version`). `omp-cloud doctor` finds either case (`plugin.loads`, below).
 
 ## What setup does
 

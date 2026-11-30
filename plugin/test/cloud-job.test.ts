@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
+import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
 import { cloudJobId, cloudJobLiveWidget, cloudJobStage, cloudJobTile, cloudJobWidget, toolCall, toolLabel } from "../src/cloud-job";
 import { metrics, pending, summary, turn } from "./builders";
 

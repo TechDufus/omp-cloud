@@ -14,7 +14,7 @@ No Kubernetes, no SaaS: one HTTP service, a [vibemon](https://github.com/stencil
 [![CI](https://img.shields.io/github/actions/workflow/status/TechDufus/omp-cloud/ci.yml?style=flat-square&colorA=222222&label=ci)](https://github.com/TechDufus/omp-cloud/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-222222?style=flat-square&colorA=222222)](LICENSE)
 [![Host: Linux with KVM](https://img.shields.io/badge/host-Linux%20%C2%B7%20KVM-222222?style=flat-square)](docs/install.md)
-[![omp 18.12.3 or newer](https://img.shields.io/badge/omp-%E2%89%A5%2018.12.3-222222?style=flat-square)](docs/install.md)
+[![omp 19.3.0 or newer](https://img.shields.io/badge/omp-%E2%89%A5%2019.3.0-222222?style=flat-square)](docs/install.md)
 
 [Quickstart](#quickstart) · [Dashboard](#the-dashboard) · [Updating](#updating) · [Docs](#documentation) · [Pairing](docs/pairing.md) · [Changelog](CHANGELOG.md) · [omp ↗](https://github.com/can1357/oh-my-pi)
 
@@ -126,7 +126,7 @@ omp-cloud has two roles, each set up once: the **server**, the Linux machine tha
 
 ### 1. The server (once)
 
-You need a Linux x86_64 machine with `/dev/kvm`, systemd and a user with sudo (asked once), and omp 18.12.3 or newer (setup installs omp when it is missing). On that machine, one command sets up everything there: vibemon, the service, the model login and the plugin in that machine's omp.
+You need a Linux x86_64 machine with `/dev/kvm`, systemd and a user with sudo (asked once), and omp 19.3.0 or newer (setup installs omp when it is missing). On that machine, one command sets up everything there: vibemon, the service, the model login and the plugin in that machine's omp.
 
 ```sh
 curl -fsSL https://omp-cloud.techdufus.com/install.sh | sh
@@ -142,7 +142,7 @@ Prefer an agent to do it? [`docs/agent-setup.md`](docs/agent-setup.md) has a pro
 
 ### 2. Each device you work from
 
-On the server itself the plugin is already installed, so step 2 is only for other machines (a laptop, a second workstation). On each, with omp 18.12.3 or newer:
+On the server itself the plugin is already installed, so step 2 is only for other machines (a laptop, a second workstation). On each, with omp 19.3.0 or newer:
 
 ```sh
 omp plugin marketplace add TechDufus/omp-cloud

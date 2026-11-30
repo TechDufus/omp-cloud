@@ -8,6 +8,10 @@ Each section opens with a one- or two-sentence summary, then groups its entries 
 
 Editors that host Agent Client Protocol agents can run cloud agents: `omp-cloud acp` makes each editor session a cloud thread, and the event stream can carry a reply as it is written. This is Service API 7.
 
+### Upgrade notes
+
+- **The plugin and the server need omp 19.3.0 or newer.** omp 19.2 replaced the UI library extensions draw with, and the plugin now draws with the new one; on an older omp `/cloud` says it needs omp 19.3.0, and `omp-cloud setup` and `omp-cloud doctor` ask for `omp update`. Run `omp update` (Tern updates its own omp), then `omp plugin upgrade`.
+
 ### Added
 
 - **`omp-cloud acp`: cloud agents in an editor.** An editor that hosts ACP agents, such as Zed, starts `omp-cloud acp` and runs cloud threads through it: the first prompt hands the workspace off with its uncommitted work, the reply shows as it is written, tool calls and the service's progress show as they happen, an approval or push question opens the editor's permission dialog, and `/pull` fetches the result branch. It uses this machine's omp-cloud connection; in Zed, add an `agent_servers` entry with command `omp-cloud` and args `["acp"]`.
@@ -17,6 +21,10 @@ Editors that host Agent Client Protocol agents can run cloud agents: `omp-cloud 
 ### Changed
 
 - **The release binary is about 30 MB larger.** It now carries the code that hands a workspace off, for `omp-cloud acp`. Nothing changes for the service.
+
+### Fixed
+
+- **The plugin loads in omp 19.3.** It failed at startup with `omp-cloud could not load in omp 19.3.0 (… imports "@oh-my-pi/pi-tui/native/describe", which omp no longer provides …)`. Cards, the `/cloud` hub, the pairing view, the live widget, cloud job tiles and the `cloud` tool's cards are now drawn with omp's new UI, in Tern and in a plain terminal.
 
 ## 0.9.1 (2026-11-16)
 

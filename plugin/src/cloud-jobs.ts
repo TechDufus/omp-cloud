@@ -26,9 +26,9 @@
 
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, type AsyncJobDetails, AsyncJobError, type AsyncJobRunResult, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
-import type { AgentProgress, StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
+import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import type { AgentProgress, StructuredSubagentOutput } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
 import { turnPayload } from "./cloud-agents";
 import { CloudChildren, freeId, isChildEvent } from "./cloud-children";
 import { cloudJobId, cloudJobLiveWidget, cloudJobStage } from "./cloud-job";

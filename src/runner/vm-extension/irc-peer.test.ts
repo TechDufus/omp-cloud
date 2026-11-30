@@ -270,7 +270,11 @@ describe("the parent's session shim", () => {
 			if (typeof member !== "function") throw new Error(`${name} is not a function`);
 			return Reflect.apply(member, shim, args);
 		};
-		expect(call("drainPendingIrcInboxMessages")).toEqual([]);
+		expect(call("hasQueuedIrcFrom", "Main")).toBe(false);
+		expect(call("hasIrcInterrupts")).toBe(false);
+		expect(call("emitIrcRelayObservation", {})).toBeUndefined();
+		const stopWatching = call("subscribeRunState", () => {});
+		expect(typeof stopWatching).toBe("function");
 		await call("waitForIrcReplies", ["x"], 100);
 		const unsubscribe = call("subscribe", () => {});
 		expect(typeof unsubscribe).toBe("function");
@@ -278,7 +282,12 @@ describe("the parent's session shim", () => {
 		await call("abort");
 		await call("dispose");
 		expect(shim.isStreaming).toBe(false);
-		expect(shim.runStartedAt).toBe(0);
+		expect(shim.runStartedAt).toBeUndefined();
+		expect(shim.hasPendingWake).toBe(false);
+		expect(shim.ircWakesPending).toBe(false);
+		// What omp's `memory://` lookup reads of every registered session.
+		const manager = shim.sessionManager as { getSessionId(): string; getCwd(): string; getSessionFile(): undefined; getArtifactsDir(): null };
+		expect([manager.getSessionId(), manager.getCwd(), manager.getSessionFile(), manager.getArtifactsDir()]).toEqual(["Parent", process.cwd(), undefined, null]);
 		expect(shim.messages).toEqual([]);
 	});
 });

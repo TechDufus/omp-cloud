@@ -5,7 +5,7 @@
  * state (working, idle) stays omp's: no `working` records and no root record are written here.
  */
 
-import type { TerminalNotification } from "@oh-my-pi/pi-tui";
+import type { TerminalNotification } from "@oh-my-pi/pi-tui/driver/notify";
 import { controlFree } from "./format";
 import type { Inbox, InboxEntry } from "./inbox";
 

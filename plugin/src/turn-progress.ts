@@ -7,7 +7,7 @@
  * turn to them: the job's widget and its `AgentProgress` then move with every request, as a native subagent's do.
  */
 
-import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
+import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { previewArgument } from "./cloud-job";
 import { eventPayload, isRecord } from "./guards";
 import type { ThreadEvent, ThreadMetrics } from "./types";

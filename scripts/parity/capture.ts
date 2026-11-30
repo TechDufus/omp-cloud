@@ -4,17 +4,18 @@
  * The session (fake model, isolated agent dir, the plugin linked from the repository, a throwaway omp-cloud service on the
  * local vmon): a native background bash job and a native `task` subagent start, a cloud task is handed off, `/jobs` opens,
  * omp's `wait` blocks on all three, the cloud agent asks a question (question card), finishes turns (turn cards), and the
- * `/cloud` hub opens. It runs twice, once per renderer, because omp draws one or the other:
+ * `/cloud` hub opens. It runs twice, once per terminal kind, because omp draws one node tree two ways:
  *
- *  native  a pty that speaks the terminal half of the Tern Surface Protocol (tmux swallows APC, so tmux cannot): omp records
- *          every message (`PI_TUI_TSP_RECORD`) and counts fallbacks (`PI_TUI_NATIVE_STATS=1`, read back from omp's log). The
- *          record is replayed through omp's own reference applier (`TspDocument`): (a) every `rows` node with the component
- *          it came from (the goal is zero from omp-cloud); (b) the job tiles and `/jobs` widgets of the cloud job against the
- *          native bash job's and subagent's, per surface (the wait card, the jobs pill's hovercard, the `/jobs` sheet, the
- *          cloud hub), by `omp.job.*` role and node kind. The native bash job carries a widget spec the fake model writes
- *          for omp's job-widget author (headline, step dots, meter, stat line, stage), so native tiles are fully drawn.
- *  ansi    tmux with `PI_TUI_NATIVE=0`: omp's classic renderer; (c) `tmux capture-pane -e` of the launch card, `/jobs` (each
- *          job), the wait view, the turn, question and answered cards and the hub, for side-by-side review.
+ *  native  a pty that speaks the terminal half of the Tern Surface Protocol (tmux swallows APC, so tmux cannot): the pty
+ *          records every message omp sends (`native/record.jsonl`). The record is replayed through the harness's reference
+ *          applier (`document.ts`): (a) every `rows` node (a `canvas` node or a rows object: pre-painted ANSI) with the
+ *          component it came from (the goal is zero from omp-cloud); (b) the job tiles and `/jobs` widgets of the cloud job
+ *          against the native bash job's and subagent's, per surface (the wait card, the jobs pill's hovercard, the `/jobs`
+ *          sheet, the cloud hub), by `omp.job.*` role and node kind. The native bash job carries a widget spec the fake model
+ *          writes for omp's job-widget author (headline, step dots, meter, stat line, stage), so native tiles are fully drawn.
+ *  ansi    tmux with `PI_TUI_NATIVE=0`: omp paints the same nodes with its plain-terminal painters; (c) `tmux capture-pane -e`
+ *          of the launch card, `/jobs` (each job), the wait view, the turn, question and answered cards and the hub, for
+ *          side-by-side review.
  *
  * The service runs from a snapshot of the committed tree (`git archive HEAD`), so another slice's half-edited `src/` cannot
  * stop it; the plugin under test is always the working tree's.
@@ -31,7 +32,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, openSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Sandbox } from "e2b";
@@ -46,7 +47,7 @@ import { acquireRunLock } from "../../test/run-lock";
 import { CLOUD_AGENT_ID, CLOUD_BG_LABEL, type ParityProvider, startParityProvider, WAITED_DONE, JOBS_DONE } from "./provider";
 import { FakeTern, type KeyName, TmuxTerminal, type Terminal } from "./terminal";
 import { checkJobsChildren } from "./children";
-import { analyze, checkJobsTail, checkSubagentStrip, printSummary, parseStats, type Summary } from "./summary";
+import { analyze, checkJobsTail, checkSubagentStrip, printSummary, type Summary } from "./summary";
 import { isCloudText, parseRecord, replay, stripAnsi } from "./tsp";
 
 const REPO_ROOT = join(import.meta.dir, "..", "..");
@@ -752,14 +753,13 @@ async function run(): Promise<Summary | undefined> {
 	await writeFile(join(options.out, "model-requests.log"), `${modelRequests.join("\n")}\n`);
 
 	if (nativeRecord === undefined) return undefined;
-	const home = join(dir, "native", "home");
 	return report.step(
 		"native: replay the TSP record",
 		async () => {
 			const records = parseRecord(await readFile(nativeRecord, "utf8"));
-			if (records.length === 0) throw new Error("PI_TUI_TSP_RECORD stayed empty: omp never drew natively");
+			if (records.length === 0) throw new Error("the TSP record stayed empty: omp never drew natively");
 			const isCloud = (identity: string): boolean => isCloudText(identity) || cloudJobIds.some(id => id !== "" && identity.includes(id));
-			const summary = analyze(replay(records, { isCloud }), parseStats(await ompLogs(home)));
+			const summary = analyze(replay(records, { isCloud }));
 			if (options.cloud) {
 				if (options.only !== "native") summary.strip = await checkSubagentStrip(options.out, cloudJobIds);
 				summary.tail = await checkJobsTail(options.out, cloudJobIds);
@@ -770,19 +770,6 @@ async function run(): Promise<Summary | undefined> {
 		},
 		summary => `${summary.frames} frames, ${summary.rows.total} rows (${summary.rows.cloud} from omp-cloud)`,
 	);
-}
-
-/** omp's log files under an isolated HOME, as one text. */
-async function ompLogs(home: string): Promise<string> {
-	const parts: string[] = [];
-	for (const dir of [join(home, ".omp", "logs"), join(home, ".omp", "agent", "logs")]) {
-		try {
-			for (const name of await readdir(dir)) parts.push(await readFile(join(dir, name), "utf8"));
-		} catch {
-			// no such directory
-		}
-	}
-	return parts.join("\n");
 }
 
 /** Deletes the pass's threads, so the next pass starts with none and no sandbox waits for the cleanup. */

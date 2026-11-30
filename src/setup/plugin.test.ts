@@ -10,7 +10,7 @@ import type { CommandResult, CommandRunner } from "../update/system";
 import { ensurePlugin, personalConfigPath, pluginChecks, type PluginOptions, refreshPluginFrom, removePlugin } from "./plugin";
 
 const TOKEN = "svc-token-do-not-print";
-const HOST_OMP: HostOmp = { path: "/fake/omp", version: "18.12.3" };
+const HOST_OMP: HostOmp = { path: "/fake/omp", version: "19.3.0" };
 
 let dir: string;
 let tokenFile: string;
@@ -447,7 +447,7 @@ describe("pluginChecks", () => {
 			probe: async () => ({ state: "loads" }),
 		});
 		expect(steps).toEqual([
-			{ id: "plugin.omp", status: "ok", detail: "omp 18.12.3 at /fake/omp" },
+			{ id: "plugin.omp", status: "ok", detail: "omp 19.3.0 at /fake/omp" },
 			{ id: "plugin.installed", status: "ok", detail: "omp-cloud@omp-cloud 0.5.1 (marketplace)" },
 			{ id: "plugin.loads", status: "ok", detail: "omp loads omp-cloud 0.5.1 (/cloud is registered)" },
 			{ id: "plugin.config", status: "ok", detail: `${homeConfig()} is present` },
@@ -542,13 +542,13 @@ describe("pluginChecks", () => {
 			expect(step?.fix).toBe("update omp-cloud (omp-cloud update), then rerun omp-cloud setup; if it still fails, report this error");
 		});
 
-		test("only an omp older than the plugin's minimum (18.12.3) is told to update omp", async () => {
+		test("only an omp older than the plugin's minimum (19.3.0) is told to update omp", async () => {
 			fake.installed = "0.5.1";
-			const old = await loads({ state: "broken", reason: "no job-widget" }, "18.12.2");
+			const old = await loads({ state: "broken", reason: "no job-widget" }, "19.2.1");
 			expect(old.step?.fix).toBe("update omp (omp update), then rerun omp-cloud setup");
-			const exact = await loads({ state: "broken", reason: "no job-widget" }, "18.12.3");
+			const exact = await loads({ state: "broken", reason: "no job-widget" }, "19.3.0");
 			expect(exact.step?.fix).toContain("omp-cloud update");
-			const newer = await loads({ state: "broken", reason: "no job-widget" }, "19.0.0");
+			const newer = await loads({ state: "broken", reason: "no job-widget" }, "20.0.0");
 			expect(newer.step?.fix).toContain("omp-cloud update");
 		});
 

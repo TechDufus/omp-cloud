@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobError, AsyncJobManager, type AsyncJob, type AsyncJobDetails } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { JobWidgetRegistry } from "@oh-my-pi/pi-coding-agent/job-widgets/types";
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
+import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
 import { CARD_VERSION, type CardDetails } from "../src/cards";
 import { cloudErrorFromStatus } from "../src/errors";
 import { isRecord } from "../src/guards";
@@ -1215,6 +1215,8 @@ function ompRegistry(): OmpRegistry {
 			asked.push(j.id);
 			return undefined;
 		},
+		caption: () => undefined,
+		requestCaption: j => void asked.push(j.id),
 		subscribe: () => () => {},
 		forget: () => {},
 		dispose: () => {},

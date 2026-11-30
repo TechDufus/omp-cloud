@@ -1,19 +1,18 @@
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { cardRenderer, CARD_TYPE, loadTui, type TuiModule } from "./cards";
+import { cardRenderer, CARD_TYPE } from "./cards";
 import { registerCloudTool } from "./tool";
 import { Cloud } from "./verbs";
 
 /** This extension's own directory (the package root), which is never shipped to the cloud. */
 const OWN_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
-/** Registers everything the plugin adds to omp. Needs omp 18.12.3+ host modules: only `index.ts` imports this, lazily. */
-export async function register(pi: ExtensionAPI): Promise<void> {
+/** Registers everything the plugin adds to omp. Needs omp 19.3.0+ host modules: only `index.ts` imports this, lazily. */
+export function register(pi: ExtensionAPI): void {
 	const cloud = new Cloud(pi, OWN_ROOT);
-	let tui: TuiModule | undefined;
 
-	// Everything registers before the first await: omp reads registrations during load.
-	pi.registerMessageRenderer(CARD_TYPE, cardRenderer(() => tui, cloud));
+	// Everything registers synchronously: omp reads registrations during load.
+	pi.registerMessageRenderer(CARD_TYPE, cardRenderer(cloud));
 
 	// `/cloud` is the only user entry point; there is deliberately no input-prefix trigger.
 	pi.registerCommand("cloud", {
@@ -58,9 +57,4 @@ export async function register(pi: ExtensionAPI): Promise<void> {
 	pi.on("agent_end", (_event, ctx) => {
 		ctx.setTimeout(() => cloud.flushCards(ctx), 100);
 	});
-
-	// pi-tui is provided by the host. Without it the cards render as plain text and the hub
-	// falls back to an inventory card.
-	tui = await loadTui();
-	cloud.setTui(tui);
 }

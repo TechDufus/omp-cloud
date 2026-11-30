@@ -2,13 +2,15 @@
  * The two terminals a parity pass drives omp in:
  *
  * - {@link FakeTern}: a pty with the half of the Tern Surface Protocol a program needs from its terminal (the `hello` reply,
- *   an ack per frame). omp sees a TSP terminal and describes its UI; nothing is drawn, the frames are replayed into
- *   documents ({@link Replay}) and omp records them (`PI_TUI_TSP_RECORD`). tmux cannot do this: it swallows APC.
- * - {@link TmuxTerminal}: a real tmux pane with `PI_TUI_NATIVE=0`, omp's classic renderer; `capture-pane -e` is the ANSI
- *   capture a person reviews.
+ *   an ack per frame). omp sees a TSP terminal and describes its UI as nodes; nothing is drawn, the frames are replayed into
+ *   documents ({@link Replay}) and written to the record file (omp 19 records nothing itself: the terminal is the one that
+ *   receives every message). tmux cannot do this: it swallows APC.
+ * - {@link TmuxTerminal}: a real tmux pane with `PI_TUI_NATIVE=0`, so omp sends no `hello` and paints the same nodes as ANSI
+ *   text with its plain-terminal painters; `capture-pane -e` is the ANSI capture a person reviews.
  */
+import { appendFileSync, writeFileSync } from "node:fs";
 import { TSP_KINDS } from "@oh-my-pi/pi-wire";
-import { splitTspMessage } from "@oh-my-pi/pi-tui/native/encode";
+import { parseTspApc, TspChunkReader } from "@oh-my-pi/pi-tui/native/apc";
 import { isRecord } from "../../src/guards";
 import { Replay, type TspRecord } from "./tsp";
 
@@ -57,15 +59,16 @@ export class FakeTern implements Terminal {
 	readonly #proc: Bun.Subprocess;
 	readonly #decoder = new TextDecoder();
 	#pending = "";
-	#chunks = new Map<string, string>();
+	readonly #chunks = new TspChunkReader();
 	/** Bytes omp wrote that were not TSP (diagnostics only). */
 	other = "";
 	exited = false;
 
 	constructor(options: LaunchOptions, readonly recordFile: string) {
+		writeFileSync(recordFile, "");
 		this.#proc = Bun.spawn(options.argv, {
 			cwd: options.cwd,
-			env: { ...options.env, TERM: "xterm-256color", TERM_PROGRAM: "tern", COLORTERM: "truecolor", PI_TUI_NATIVE: "1", PI_TUI_NATIVE_STATS: "1", PI_TUI_TSP_RECORD: recordFile },
+			env: { ...options.env, TERM: "xterm-256color", TERM_PROGRAM: "tern", COLORTERM: "truecolor", PI_TUI_NATIVE: "1" },
 			terminal: { cols: options.cols, rows: options.rows, data: (_terminal, data) => this.#onData(this.#decoder.decode(data, { stream: true })) },
 		});
 		void this.#proc.exited.then(() => {
@@ -106,25 +109,18 @@ export class FakeTern implements Terminal {
 	}
 
 	#message(sequence: string): void {
-		const raw = splitTspMessage(sequence);
+		const part = parseTspApc(sequence);
+		const raw = part === null ? null : this.#chunks.feed(part);
 		if (raw === null) return;
-		const chunk = raw.params.c;
-		let body = raw.body;
-		if (chunk !== undefined) {
-			body = (this.#chunks.get(chunk) ?? "") + raw.body;
-			if (raw.params.m === "1") {
-				this.#chunks.set(chunk, body);
-				return;
-			}
-			this.#chunks.delete(chunk);
-		}
 		let value: unknown;
 		try {
-			value = JSON.parse(body);
+			value = JSON.parse(raw.body);
 		} catch {
 			return;
 		}
 		if (!isRecord(value)) return;
+		const record: TspRecord = { t: Date.now(), dir: "out", verb: raw.verb, body: value };
+		appendFileSync(this.recordFile, `${JSON.stringify(record)}\n`);
 		if (raw.verb === "q" && value.q === "hello") {
 			this.#reply("r", { r: "hello", v: 1, term: "parity-harness", ver: "1", kinds: TSP_KINDS, features: [], apc: 65_536, credits: 2, cols: 120, cell: { w: 9, h: 18 }, dark: true, reduceMotion: false, hour12: false });
 			return;
@@ -133,7 +129,6 @@ export class FakeTern implements Terminal {
 			this.#reply("r", { r: "blobs", have: [] });
 			return;
 		}
-		const record: TspRecord = { t: Date.now(), dir: "out", verb: raw.verb, body: value };
 		this.replay.apply(record);
 		if (raw.verb === "f" && typeof value.sf === "string" && typeof value.s === "number") this.#reply("e", { ev: "ack", sf: value.sf, s: value.s });
 	}
@@ -183,7 +178,7 @@ function quote(word: string): string {
 	return `'${word.replaceAll("'", `'\\''`)}'`;
 }
 
-/** omp's classic renderer in a tmux pane of its own session. */
+/** omp's plain-terminal painters in a tmux pane of its own session. */
 export class TmuxTerminal implements Terminal {
 	readonly kind = "ansi";
 	readonly session: string;

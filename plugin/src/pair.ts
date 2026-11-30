@@ -5,11 +5,11 @@
  * the offer unless it paired.
  */
 
-import type { Component, NativeNode, Theme } from "@oh-my-pi/pi-tui";
-import type { TuiModule } from "./cards";
+import { signal, type KeyEvent } from "@oh-my-pi/pi-tui";
 import { countdown } from "./connect";
 import { clip } from "./format";
 import type { DeviceAccess, OfferState, OfferStatus, PairingOffer } from "./types";
+import { col, node, span, text, type UiNode } from "./ui";
 
 export interface PairApi {
 	pairingOffer(id: string): Promise<OfferState>;
@@ -24,11 +24,8 @@ export type PairOutcome = { kind: "paired"; name: string } | { kind: "closed"; s
 export interface PairDeps {
 	api: PairApi;
 	offer: PairingOffer;
-	theme: Pick<Theme, "fg" | "bold">;
-	tui: Pick<TuiModule, "truncateToWidth" | "matchesKey" | "col" | "text" | "span">;
 	/** Puts text on the clipboard, best effort: omp's `copyToClipboard` (OSC 52, then a native copy) gives no failure signal, so a resolved call does not mean the text arrived. Called once. */
 	copy(text: string): Promise<void>;
-	requestRender(): void;
 	done(result: PairOutcome): void;
 	now?(): number;
 	/** Milliseconds between polls of the offer; 1000 by default. */
@@ -52,8 +49,8 @@ const STATUS_TEXT: Partial<Record<OfferStatus, string>> = {
 	expired: "expired",
 };
 
-/** The pairing overlay. `start` begins polling; `dispose` (called by the host) stops it and cancels an offer that did not pair. */
-export class PairComponent implements Component {
+/** The pairing overlay: `view` is what `ctx.ui.custom` shows. `start` begins polling; `dispose` stops it and cancels an offer that did not pair. */
+export class PairComponent {
 	readonly #d: PairDeps;
 	#offer: OfferState;
 	#error = "";
@@ -62,11 +59,24 @@ export class PairComponent implements Component {
 	#timer: Timer | undefined;
 	#closeTimer: Timer | undefined;
 	#polling = false;
-	#node: { key: string; node: NativeNode } | undefined;
+	/** Bumped after every poll, which also moves the countdown on: the view's one region rebuilds then. */
+	readonly #revision = signal(0);
+	/** The status, the keys that act now, the countdown and, until the offer ends, the code (one monospace run that wraps by character). */
+	readonly view: UiNode;
 
 	constructor(deps: PairDeps) {
 		this.#d = deps;
 		this.#offer = { id: deps.offer.id, status: "open", expiresAt: deps.offer.expiresAt, request: null, device: null };
+		this.view = node(
+			"overlay",
+			{ role: "omp.cloud.pair", size: "md", anchor: "center", head: "☁ pair a device" },
+			() => {
+				this.#revision();
+				return this.#pair();
+			},
+			undefined,
+			{ onKey: key => this.#onKey(key) },
+		);
 	}
 
 	get status(): OfferStatus {
@@ -88,8 +98,6 @@ export class PairComponent implements Component {
 		if (!this.#finished) this.#cancel();
 		this.#finished = true;
 	}
-
-	invalidate(): void {}
 
 	/** Cancels the offer unless it paired; failures are ignored (the offer expires on its own in minutes). */
 	#cancel(): void {
@@ -116,7 +124,7 @@ export class PairComponent implements Component {
 			this.#error = e instanceof Error ? e.message : String(e);
 		} finally {
 			this.#polling = false;
-			if (!this.#finished) this.#d.requestRender();
+			if (!this.#finished) this.#revision.update(n => n + 1);
 		}
 	}
 
@@ -144,17 +152,16 @@ export class PairComponent implements Component {
 		await this.#poll();
 	}
 
-	handleInput(data: string): void {
-		const { matchesKey } = this.#d.tui;
-		if (matchesKey(data, "escape") || matchesKey(data, "q") || matchesKey(data, "ctrl+c")) {
+	#onKey(key: KeyEvent): boolean {
+		if (key.kind === "release") return false;
+		if (key.id === "escape" || key.id === "q" || key.id === "ctrl+c") {
 			this.#finish(this.#offer.status === "paired" ? { kind: "paired", name: this.#offer.device?.name ?? "" } : { kind: "closed", status: this.#offer.status });
-		} else if (matchesKey(data, "y")) {
-			void this.#decide("full");
-		} else if (matchesKey(data, "t")) {
-			void this.#decide("threads");
-		} else if (matchesKey(data, "n")) {
-			void this.#decide("decline");
+			return true;
 		}
+		const choice = key.id === "y" ? "full" : key.id === "t" ? "threads" : key.id === "n" ? "decline" : undefined;
+		if (choice === undefined) return false;
+		void this.#decide(choice);
+		return true;
 	}
 
 	/** The status sentence, and the keys that act now. */
@@ -178,45 +185,17 @@ export class PairComponent implements Component {
 		return TERMINAL.includes(this.#offer.status) || Number.isNaN(left) ? "" : `expires in ${countdown(left)}`;
 	}
 
-	render(width: number): readonly string[] {
-		const { theme, tui } = this.#d;
-		const w = Math.max(20, width);
-		const fit = (s: string): string => tui.truncateToWidth(s, w);
+	#pair(): UiNode {
 		const st = this.#state();
-		const lines = [theme.bold(theme.fg("accent", "☁ pair a device")), theme.fg(st.tone, st.status)];
-		if (this.#error) lines.push(theme.fg("error", `! ${clip(this.#error, 200)}`));
-		lines.push(theme.fg("dim", [st.keys, this.#remaining()].filter(Boolean).join(" · ")));
+		const rows = [text([span(st.status, st.tone)], { wrap: "word" }), text([span([st.keys, this.#remaining()].filter(Boolean).join(" · "), "dim")], { wrap: "word" })];
+		if (this.#error) rows.push(text([span(`! ${clip(this.#error, 200)}`, "error")], { wrap: "word" }));
 		if (!TERMINAL.includes(this.#offer.status)) {
-			const code = this.#d.offer.code;
-			lines.push("");
-			for (let i = 0; i < code.length; i += w - 2) lines.push(`  ${theme.bold(theme.fg("accent", code.slice(i, i + w - 2)))}`);
-			lines.push("", theme.fg("muted", COPY_TEXT), theme.fg("muted", NEXT_TEXT));
-		}
-		return lines.map(fit);
-	}
-
-	/** Tern: the same facts as text; the code is one monospace run that wraps by character. */
-	describe(): NativeNode {
-		const { tui } = this.#d;
-		const st = this.#state();
-		const done = TERMINAL.includes(this.#offer.status);
-		const key = JSON.stringify([st, this.#error, this.#remaining(), done]);
-		if (this.#node?.key === key) return this.#node.node;
-		const rows = [
-			tui.text([tui.span("☁ pair a device", "accent bold")], { wrap: "none" }),
-			tui.text([tui.span(st.status, st.tone)], { wrap: "word" }),
-			tui.text([tui.span([st.keys, this.#remaining()].filter(Boolean).join(" · "), "dim")], { wrap: "word" }),
-		];
-		if (this.#error) rows.push(tui.text([tui.span(`! ${clip(this.#error, 200)}`, "error")], { wrap: "word" }));
-		if (!done) {
 			rows.push(
-				tui.text([tui.span(this.#d.offer.code, "accent mono strong")], { wrap: "char" }),
-				tui.text([tui.span(COPY_TEXT, "muted")], { wrap: "word" }),
-				tui.text([tui.span(NEXT_TEXT, "muted")], { wrap: "word" }),
+				text([span(this.#d.offer.code, "accent mono strong")], { wrap: "char" }),
+				text([span(COPY_TEXT, "muted")], { wrap: "word" }),
+				text([span(NEXT_TEXT, "muted")], { wrap: "word" }),
 			);
 		}
-		const node = tui.col(rows, { role: "omp.cloud.pair" });
-		this.#node = { key, node };
-		return node;
+		return col(rows, { gap: "sm" });
 	}
 }

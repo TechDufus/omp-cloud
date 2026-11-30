@@ -7,11 +7,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
+import type { CoordinationDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CloudClient, type FetchFn } from "../src/api";
 import { CloudAgents, IRC_CAPABILITY } from "../src/cloud-agents";
@@ -63,7 +63,7 @@ function rig(script: Script) {
 	return { agents, registry, service, done: () => { agents.dispose(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
-const write = (registry: AgentRegistry, message: string): Promise<AgentToolResult<CoordinationDetails>> => executeSend({ registry, senderId: "Main" }, { to: AGENT, message });
+const write = (registry: AgentRegistryApi, message: string): Promise<AgentToolResult<CoordinationDetails>> => executeSend({ registry, senderId: "Main" }, { to: AGENT, message });
 const textOf = (r: AgentToolResult<CoordinationDetails>): string => r.content.map(c => (c.type === "text" ? c.text : "")).join("");
 
 let done: (() => void) | undefined;

@@ -3,13 +3,14 @@
  *
  * A compiled omp has no `node_modules` for an extension to resolve from: it answers an extension's `@oh-my-pi/*` imports from
  * a registry built into the binary by `scripts/legacy-pi-virtual-module.ts` (omp's `packages/coding-agent`). The registry is
- * the exports of seven packages, with different rules for the catch-all `./*` export of each (coding-agent, agent, ai, natives
- * and utils: named exports only; catalog: top-level files; tui: nested). An import outside it works from a checkout, where
- * the specifier resolves to this repository's `node_modules`, and fails in a compiled omp with `Cannot find package`.
- * That is how `job-widgets/text-tap` and `job-widgets/types` shipped: they are in coding-agent's `./*` export and not in
- * its bundled list; `main` and `irc/*` (so `irc/bus`) are not served either, while `async/job-manager`, `registry/*`,
- * `internal-urls/*`, `session/*`, pi-tui's `tools/job-widget` and `@oh-my-pi/pi-utils` are. The rule is about what is served,
- * not how it is imported: a literal dynamic `import()` of a served module gets the same instance as a static import.
+ * the exports of eight packages, with different rules for the catch-all `./*` export of each (coding-agent, agent, ai and
+ * natives: named exports only; catalog, utils and omptype: top-level files; tui: nested). An import outside it works from a
+ * checkout, where the specifier resolves to this repository's `node_modules`, and fails in a compiled omp with
+ * `Cannot find package`. That is how coding-agent's `ui/*`, `irc/*` and `job-widgets/*` stay out of reach: they are not named
+ * exports (`main` neither), while `async/job-manager`, `registry/*`, `internal-urls/*`, `session/*`, `tools/*`, `modes/*`,
+ * `tools/details/job-widget`, every pi-tui module and `@oh-my-pi/pi-utils` are. `@oh-my-pi/pi-wire` is not bundled at all: it
+ * is `import type` only. The rule is about what is served, not how it is imported: a literal dynamic `import()` of a served
+ * module gets the same instance as a static import.
  *
  * Two checks. The first derives the served set from the pinned packages' `package.json` exports with omp's own rules and is
  * deterministic. The second, when Tern's compiled omp binaries are on this machine, looks for each import's key (quoted) in
@@ -45,15 +46,19 @@ const BUNDLED: readonly BundledPackage[] = [
 	{ dir: "pi-coding-agent", rootWildcard: null },
 	{ dir: "pi-natives", rootWildcard: null },
 	{ dir: "pi-tui", rootWildcard: "nested" },
-	{ dir: "pi-utils", rootWildcard: null },
+	{ dir: "pi-utils", rootWildcard: "flat" },
+	{ dir: "omptype", rootWildcard: "flat" },
 ];
 
 const UNSAFE_BASENAMES = new Set(["worker-entry"]);
 const SOURCE_FILE = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/;
 
+/** Where an export's source is: omp reads `import`; omptype's published manifest names the source `bun` instead (omp builds from the monorepo's, which says `import`). */
 function importTarget(value: unknown): string | undefined {
 	if (typeof value === "string") return value;
-	return isRecord(value) && typeof value.import === "string" ? value.import : undefined;
+	if (!isRecord(value)) return undefined;
+	if (typeof value.import === "string") return value.import;
+	return typeof value.bun === "string" ? value.bun : undefined;
 }
 
 function safeBasename(basename: string): boolean {
@@ -61,10 +66,10 @@ function safeBasename(basename: string): boolean {
 	return !/\.(test|spec|d|d\.json|generated|bench)$/.test(basename);
 }
 
-/** The files under `cwd` that end in `suffix`; none when the directory is not there (omp skips such an export too). */
-async function sourceFiles(cwd: string, suffix: string): Promise<string[]> {
+/** The files under `cwd` that match `pattern`; none when the directory is not there (omp skips such an export too). */
+async function sourceFiles(cwd: string, pattern: string): Promise<string[]> {
 	try {
-		return await Array.fromAsync(new Bun.Glob(`**/*${suffix}`).scan({ cwd, onlyFiles: true }));
+		return await Array.fromAsync(new Bun.Glob(pattern).scan({ cwd, onlyFiles: true }));
 	} catch (error) {
 		if (isRecord(error) && error.code === "ENOENT") return [];
 		throw error;
@@ -97,12 +102,15 @@ async function servedKeys(): Promise<Set<string>> {
 			const sourceSuffix = source.slice(sourceStar + 1);
 			if (!SOURCE_FILE.test(sourceSuffix)) continue;
 			const rootWildcard = exportPrefix === "" || exportPrefix === "/";
-			if (rootWildcard && (exportKey !== "./*" || !pkg.rootWildcard)) continue;
-			for (const found of await sourceFiles(join(root, sourcePrefix), sourceSuffix)) {
+			if (rootWildcard && !pkg.rootWildcard) continue;
+			// A `.js` target names TypeScript sources: Bun resolves `x.js` to `x.ts` and `x.tsx`.
+			const suffixes = sourceSuffix === ".js" ? [".ts", ".tsx"] : [sourceSuffix];
+			for (const found of await sourceFiles(join(root, sourcePrefix), sourceSuffix === ".js" ? "**/*.{ts,tsx}" : `**/*${sourceSuffix}`)) {
 				const match = found.split(sep).join("/");
-				if (!match.endsWith(sourceSuffix)) continue;
+				const suffix = suffixes.find(candidate => match.endsWith(candidate));
+				if (!suffix) continue;
 				if (rootWildcard && pkg.rootWildcard === "flat" && match.includes("/")) continue;
-				const basename = match.slice(0, match.length - sourceSuffix.length);
+				const basename = match.slice(0, match.length - suffix.length);
 				const segments = basename.split("/");
 				if (segments.some(s => s.startsWith(".") || s.startsWith("_"))) continue;
 				if (!safeBasename(segments.at(-1) ?? "")) continue;
@@ -195,13 +203,28 @@ describe("the runtime omp imports of the plugin", () => {
 
 	test("the served set follows omp's rules", async () => {
 		const served = await servedKeys();
-		// Roots, named exports, and the wildcard exports that omp expands.
-		for (const key of ["@oh-my-pi/pi-coding-agent", "@oh-my-pi/pi-tui", "@oh-my-pi/pi-tui/tools/job-widget", "@oh-my-pi/pi-coding-agent/async/job-manager", "@oh-my-pi/pi-utils"]) {
-			expect(served.has(key)).toBe(true);
+		// Roots, named exports, and the wildcard exports that omp expands: coding-agent's by name (`./modes/*`, `./tools/*`), pi-tui's nested, pi-utils' and omptype's flat.
+		for (const key of [
+			"@oh-my-pi/pi-coding-agent",
+			"@oh-my-pi/pi-tui",
+			"@oh-my-pi/pi-tui/driver/session",
+			"@oh-my-pi/pi-tui/driver/notify",
+			"@oh-my-pi/pi-coding-agent/async/job-manager",
+			"@oh-my-pi/pi-coding-agent/tools/details/job-widget",
+			"@oh-my-pi/pi-coding-agent/modes/view-model/overlays/ask-dialog",
+			"@oh-my-pi/pi-utils",
+			"@oh-my-pi/pi-utils/abortable",
+			"@oh-my-pi/omptype/zod",
+		]) {
+			expect(served.has(key), key).toBe(true);
 		}
-		// coding-agent's root `./*` is not in the registry.
-		expect(served.has("@oh-my-pi/pi-coding-agent/job-widgets/text-tap")).toBe(false);
-		expect(served.has("@oh-my-pi/pi-coding-agent/main")).toBe(false);
+		// coding-agent's `ui/*`, `irc/*` and `job-widgets/*` and its `main` are not in the registry (omp's own job widget view is `ui/tools/jobs/widget`).
+		for (const key of ["@oh-my-pi/pi-coding-agent/ui/tools/jobs/widget", "@oh-my-pi/pi-coding-agent/irc/bus", "@oh-my-pi/pi-coding-agent/job-widgets/text-tap", "@oh-my-pi/pi-coding-agent/main"]) {
+			expect(served.has(key), key).toBe(false);
+		}
+		// pi-tui lost its `tools/*`, and pi-wire is not bundled.
+		expect(served.has("@oh-my-pi/pi-tui/tools/job-widget")).toBe(false);
+		expect(served.has("@oh-my-pi/pi-wire")).toBe(false);
 	});
 
 	test("every one is a module a compiled omp serves", async () => {

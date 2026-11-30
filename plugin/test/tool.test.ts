@@ -1,24 +1,24 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui";
-import type { NativeToolView } from "@oh-my-pi/pi-tui/tools/renderer";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { asCard, cardContent, cardPlain, loadTui, type CardDetails } from "../src/cards";
+import { asCard, cardContent, cardPlain, type CardDetails } from "../src/cards";
 import { run } from "../src/exec";
 import { cloudJobId } from "../src/cloud-job";
 import { originsFromEntries } from "../src/deliver";
 import { git } from "../src/snapshot";
-import { describeResult } from "../src/tool-view";
+import { renderResult } from "../src/tool-view";
 import { runTool, type ToolParams } from "../src/tool";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { AnswerBody, HandoffRequest, ThreadDetail, ThreadResult, ThreadSummary } from "../src/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import type { Env } from "../src/config";
 import { Cloud } from "../src/verbs";
 import { detail, event, metrics, pending, question, summary, turn, whoami } from "./builders";
 import { cloudEnv, fakeHost, fakePi, fakeSettings, until, type FakeHost, type FakePi } from "./fakes";
+import { overlayHost, press } from "./overlay";
+import { byRole, tree, walk, type Tree } from "./ui-tree";
 import { cleanup, commitFile, configureRepo, isolateOmp, remoteFixture, tmp, type Fixture } from "./helpers";
 
 afterEach(cleanup);
@@ -460,34 +460,21 @@ describe("/cloud verbs sharing the tool's thread resolution", () => {
 	});
 
 	test("in a TUI the hub opens as an overlay; its action runs, then the hub reopens until closed", async () => {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
 		const script = [["s"], ["q"]];
 		const opened: unknown[] = [];
-		const custom = (async (factory: (...a: unknown[]) => unknown, options: unknown) => {
-			opened.push(options);
-			const { promise, resolve } = Promise.withResolvers<unknown>();
-			const hub = (await factory({ requestRender() {} }, { fg: (_c: string, t: string) => t, bold: (t: string) => t }, {}, resolve)) as {
-				refresh(): Promise<void>;
-				handleInput(d: string): void;
-				dispose(): void;
-			};
-			await hub.refresh();
+		const custom = overlayHost(async view => {
+			await until(() => JSON.stringify(tree(view)).includes(ID));
 			// The first hub asks to send to the selected thread; the reopened one is closed.
-			for (const key of script.shift() ?? ["q"]) hub.handleInput(key);
-			const result = await promise;
-			hub.dispose();
-			return result;
-		}) as never;
+			for (const key of script.shift() ?? ["q"]) press(view, key);
+		}, opened);
 		const { cloud, host, pi } = await setup({
 			mode: "tui",
 			hostOpts: { custom, input: async () => "ship it", confirm: true },
 		});
-		cloud.setTui(tui);
 		await cloud.handle("", host.host as never);
 
 		expect(opened).toHaveLength(2);
-		expect(opened[0]).toMatchObject({ overlay: true });
+		expect(opened[0]).toEqual({ overlay: true });
 		const msg = state.reqs.find(r => r.path === `/api/v1/threads/${ID}/messages`);
 		expect(msg?.json).toEqual({ text: "ship it" });
 		expect(host.notes.map(n => n[0])).toContain(`☁ queued turn 3 on ${TAG}`);
@@ -495,9 +482,7 @@ describe("/cloud verbs sharing the tool's thread resolution", () => {
 	});
 
 	test("a host that never builds the overlay falls back to the inventory card", async () => {
-		const tui = await loadTui();
 		const { cloud, host, pi } = await setup({ mode: "tui", hostOpts: { custom: (async () => undefined) as never } });
-		cloud.setTui(tui);
 		await cloud.handle("", host.host as never);
 		expect((pi.sent[0]?.message.details as CardDetails).kind).toBe("inventory");
 	});
@@ -548,18 +533,17 @@ describe("/cloud verbs sharing the tool's thread resolution", () => {
 	});
 });
 
-describe("native views against the API", () => {
+describe("tool views against the API", () => {
 	const FINAL = { isPartial: false } as const;
 
-	function nodes(view: NativeToolView | undefined): NativeNode[] {
-		const out: NativeNode[] = [];
-		const visit = (n: NativeNode): void => {
-			out.push(n);
-			for (const c of n.c ?? []) if ("k" in c) visit(c);
-		};
-		for (const c of view?.body ?? []) if ("k" in c) visit(c);
-		return out;
+	/** The result as a view: a bare card, its `head` and `tone` props over its body nodes. */
+	function viewOf(res: Parameters<typeof renderResult>[0]): Tree {
+		const built = renderResult(res, FINAL);
+		if (!built) throw new Error("the result has no view");
+		return tree(built);
 	}
+
+	const nodes = (view: Tree): Tree[] => (view.c ?? []).flatMap(walk);
 
 	test("status and list of a thread are omp job tiles, never rows, drawn from what the service sent", async () => {
 		state.detail = detail({
@@ -573,44 +557,32 @@ describe("native views against the API", () => {
 		state.listed = [summary({ id: ID, title: "Add Greet", phase: "working" })];
 		const { cloud, host } = await setup();
 
-		const status = describeResult(await call(cloud, host, { op: "status", thread: ID }), FINAL);
-		expect(status?.head).toEqual([{ t: "waiting on 1 job", s: "toolTitle strong" }]);
-		expect(status?.tone).toBe("info");
+		const status = viewOf(await call(cloud, host, { op: "status", thread: ID }));
+		expect(status.p?.head).toEqual([{ t: "waiting on 1 job", s: "toolTitle strong" }]);
+		expect(status.p?.tone).toBe("info");
 		const roles = nodes(status).flatMap(n => (typeof n.p?.role === "string" ? [n.p.role] : []));
 		expect(roles).toEqual(expect.arrayContaining(["omp.job.tiles", "omp.job.tile"]));
-		expect(nodes(status).filter(n => n.k === "rows")).toEqual([]);
-		expect(JSON.stringify(status?.body)).toContain("bash: bun test");
+		expect(nodes(status).filter(n => n.k === "canvas")).toEqual([]);
+		expect(JSON.stringify(status.c)).toContain("bash: bun test");
 
-		const listed = describeResult(await call(cloud, host, { op: "list" }), FINAL);
-		expect(nodes(listed).filter(n => n.k === "rows")).toEqual([]);
+		const listed = viewOf(await call(cloud, host, { op: "list" }));
+		expect(nodes(listed).filter(n => n.k === "canvas")).toEqual([]);
 		expect(nodes(listed).some(n => n.p?.role === "omp.job.tile")).toBe(true);
 	});
 });
 
-describe("the hub as native nodes in a TUI", () => {
-	test("its description lists the threads, and a button of it closes it with the action the key would", async () => {
-		const tui = await loadTui();
-		if (!tui) throw new Error("the host pi-tui is required");
-		let described: NativeNode | undefined;
-		const custom = (async (factory: (...a: unknown[]) => unknown) => {
-			const { promise, resolve } = Promise.withResolvers<unknown>();
-			const hub = (await factory({ requestRender() {} }, { fg: (_c: string, t: string) => t, bold: (t: string) => t }, {}, resolve)) as {
-				refresh(): Promise<void>;
-				describe(cx: DescribeContext): NativeNode;
-				handleNativeEvent(e: NativeUiEvent): void;
-				dispose(): void;
-			};
-			await hub.refresh();
-			described = hub.describe({ cols: 120, reduceMotion: false, dark: true, supports: () => true, feature: () => false });
-			hub.handleNativeEvent({ type: "action", key: "actions/close", act: "close", mods: [] });
-			const result = await promise;
-			hub.dispose();
-			return result;
-		}) as never;
+describe("the hub as nodes in a TUI", () => {
+	test("its view lists the threads, and a button of it closes it with the action the key would", async () => {
+		let described: Tree | undefined;
+		const custom = overlayHost(async view => {
+			await until(() => JSON.stringify(tree(view)).includes(ID));
+			described = tree(view);
+			view.handlers.onAction?.("close", { type: "action", key: "actions/close", act: "close", mods: [] });
+		});
 		const { cloud, host } = await setup({ mode: "tui", hostOpts: { custom } });
-		cloud.setTui(tui);
 		await cloud.handle("", host.host as never);
-		expect(described?.p?.role).toBe("omp.cloud.hub");
+		expect(described?.p?.role).toBe("omp.overlay.cloud");
+		expect(described && byRole(described, "omp.cloud.hub")).toBeDefined();
 		expect(JSON.stringify(described)).toContain(ID);
 	});
 });

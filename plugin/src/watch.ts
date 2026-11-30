@@ -1,5 +1,7 @@
-import type { DescribeContext, NativeNode, TUI } from "@oh-my-pi/pi-tui";
-import type { TuiModule } from "./cards";
+import { signal } from "@oh-my-pi/pi-tui";
+import type { ExtensionUiFactory } from "@oh-my-pi/pi-coding-agent";
+import * as kit from "./ui";
+import type { UiNode } from "./ui";
 import { shortName, VERBS, verbHelp } from "./commands";
 import { follow, LIFECYCLE_KINDS, wallClock, type Clock, type EventSource, type Follower, type FollowOptions } from "./events";
 import { clip, formatDuration, pushedText, threadHeading, threadTag } from "./format";
@@ -255,21 +257,21 @@ export function thinkingToken(level: string): string | undefined {
  * The row as a native (TSP) `agent` node, the one omp draws for its own subagents, so a cloud thread
  * looks like one in Tern. The terminal counts `stats.age` and `tool.age` itself from the ages given here.
  */
-function nativeRow(tui: TuiModule, row: WidgetRow, now: number): NativeNode {
+function nativeRow(row: WidgetRow, now: number): UiNode {
 	const waiting = row.kind === "waiting";
-	const children: NativeNode[] = [];
+	const children: UiNode[] = [];
 	if (waiting) {
 		children.push(
-			tui.text([tui.span(`${row.question}${row.more > 0 ? ` (+${row.more} more)` : ""}`, "warning")], { wrap: "word" }),
-			tui.text([tui.span(`/cloud answer ${row.short}`, "dim")]),
+			kit.text([kit.span(`${row.question}${row.more > 0 ? ` (+${row.more} more)` : ""}`, "warning")], { wrap: "word" }),
+			kit.text([kit.span(`/cloud answer ${row.short}`, "dim")]),
 		);
 	} else if (!row.tool && (row.seq > 0 || row.kind !== "working")) {
-		children.push(tui.text([tui.span(row.text, "dim")], { wrap: "none" }));
+		children.push(kit.text([kit.span(row.text, "dim")], { wrap: "none" }));
 	}
 	const badges: { text: string; tone: "warning" | "error" }[] = [];
 	if (waiting) badges.push({ text: "waiting for you", tone: "warning" });
 	if (row.error) badges.push({ text: "tool failed", tone: "error" });
-	return tui.node(
+	return kit.node(
 		"agent",
 		{
 			name: row.short,
@@ -298,9 +300,11 @@ export function widgetLines(model: WidgetModel, now: number): string[] {
 	return lines;
 }
 
-/** What a TUI widget is built from: the ordered rows with their spinner or `?` kind, and the overflow count. A change remounts the widget; anything else only repaints it. */
-function structureKey(model: WidgetModel): string {
-	return `${model.rows.map(r => `${r.id}:${r.kind === "waiting" ? "?" : "spin"}`).join("|")}|+${model.overflow}`;
+/** The widget's rows as nodes, one `agent` row per thread and the overflow count under them. */
+function widgetNodes(model: WidgetModel, now: number): UiNode[] {
+	const nodes = model.rows.map(r => nativeRow(r, now));
+	if (model.overflow > 0) nodes.push(kit.text([kit.span(overflowText(model.overflow), "muted")], { wrap: "none" }, "overflow"));
+	return nodes;
 }
 
 /** Where finished turns and new questions go; the extension posts them as transcript cards or, for a person's own threads, into the inbox. */
@@ -355,13 +359,13 @@ export class Watcher {
 	readonly #api: WatchApi;
 	readonly #sink: WatchSink | undefined;
 	readonly #followOptions: FollowOptions;
-	readonly #getTui: () => TuiModule | undefined;
 	readonly #now: () => number;
 	readonly #watched = new Map<string, Watched>();
 	readonly #clock: Clock;
 	/** Waiting for threads: the watcher tells it what the streams show. */
 	readonly waits: Waits;
-	#model: WidgetModel = { rows: [], overflow: 0 };
+	/** The rows the live widget draws: it repaints when they change (the clocks alone never change them). */
+	readonly #model = signal<WidgetModel>({ rows: [], overflow: 0 }, { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) });
 	/** Where a running turn is registered as a job of the host; undefined when the host has no jobs. */
 	readonly #jobs: CloudJobs | undefined;
 	/** The cloud agents the threads are in omp's registry as: their results are published and relayed as turns end. */
@@ -372,24 +376,21 @@ export class Watcher {
 	readonly #update: (() => boolean) | undefined;
 	/** What the cloud is called, shown last in the footer status; undefined while it is unknown. */
 	readonly #cloud: (() => string | undefined) | undefined;
-	/** What the widget slot currently holds: a TUI structure key or the joined lines; undefined when it is empty. */
+	/** What the widget slot currently holds: `tui` for the live widget, else the joined lines; undefined when it is empty. */
 	#shown: string | undefined;
-	/** The TUI the mounted widget was built for. */
-	#ui: TUI | undefined;
 
 	constructor(
 		host: Host,
 		api: WatchApi,
 		sink?: WatchSink,
 		followOptions: FollowOptions = {},
-		opts: { tui?: () => TuiModule | undefined; now?: () => number; jobs?: CloudJobs; agents?: CloudAgents; unread?: () => number; update?: () => boolean; cloud?: () => string | undefined } = {},
+		opts: { now?: () => number; jobs?: CloudJobs; agents?: CloudAgents; unread?: () => number; update?: () => boolean; cloud?: () => string | undefined } = {},
 	) {
 		this.#host = host;
 		this.#api = api;
 		this.#sink = sink;
 		this.#followOptions = followOptions;
 		this.#clock = followOptions.clock ?? wallClock;
-		this.#getTui = opts.tui ?? (() => undefined);
 		this.#now = opts.now ?? (() => this.#clock.now());
 		this.#jobs = opts.jobs;
 		this.#agents = opts.agents;
@@ -416,7 +417,6 @@ export class Watcher {
 		if (!moved) return;
 		// The new UI holds none of our widget.
 		this.#shown = undefined;
-		this.#ui = undefined;
 		this.#renderWidget();
 	}
 
@@ -477,7 +477,6 @@ export class Watcher {
 		for (const w of this.#watched.values()) this.#close(w);
 		this.#watched.clear();
 		this.#shown = undefined;
-		this.#ui = undefined;
 		this.#host.ui.setWidget(WIDGET_KEY, undefined);
 		this.refreshStatus();
 	}
@@ -502,19 +501,18 @@ export class Watcher {
 		w.follower?.stop();
 	}
 
-	/** Brings the widget slot in line with the watched threads: removed when none is active, else rows in the TUI or plain lines. */
+	/** Brings the widget slot in line with the watched threads: removed when none is active, else the live widget in a TUI or plain lines elsewhere. */
 	#renderWidget(): void {
 		const model = widgetModel([...this.#watched.values()].filter(w => !this.#jobs?.has(w.id)));
 		if (model.rows.length === 0) {
 			if (this.#shown === undefined) return;
 			this.#shown = undefined;
-			this.#ui = undefined;
 			this.#host.ui.setWidget(WIDGET_KEY, undefined);
+			this.#model.set(model);
 			return;
 		}
-		this.#model = model;
-		const tui = this.#host.mode === "tui" ? this.#getTui() : undefined;
-		if (!tui) {
+		this.#model.set(model);
+		if (this.#host.mode !== "tui") {
 			const lines = widgetLines(model, this.#now());
 			const key = lines.join("\n");
 			if (key === this.#shown) return;
@@ -522,66 +520,13 @@ export class Watcher {
 			this.#host.ui.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
 			return;
 		}
-		const key = structureKey(model);
-		if (key === this.#shown) {
-			this.#ui?.requestRender();
-			return;
-		}
-		this.#shown = key;
-		this.#host.ui.setWidget(
-			WIDGET_KEY,
-			(ui, theme) => {
-				this.#ui = ui;
-				const root = new tui.Container();
-				// A Loader opens with a blank line (it spaces omp's own working row); omp already puts a spacer above
-				// widgets, so rows here drop it and stack. The subclass also describes itself natively (Tern): the Loader
-				// would flatten the message to one muted span, and its clock freezes between events there.
-				const now = this.#now;
-				const mod: TuiModule = tui;
-				class Row extends tui.Loader {
-					readonly #current: () => WidgetRow | undefined;
-					#node: NativeNode | undefined;
-					#key = "";
-					constructor(ui: TUI, current: () => WidgetRow | undefined, waiting: boolean) {
-						// Reads the live model on every frame, so the elapsed time ticks without a timer of ours.
-						const message = (): string => {
-							const row = current();
-							return row
-								? rowSegments(row, now())
-										.map(([tone, text]) => (tone ? theme.fg(tone, text) : text))
-										.join("")
-								: "";
-						};
-						super(ui, s => theme.fg(waiting ? "warning" : "accent", s), s => s, message, waiting ? ["?"] : undefined);
-						this.#current = current;
-					}
-					override render(width: number): readonly string[] {
-						const lines = super.render(width);
-						return lines[0] === "" ? lines.slice(1) : lines;
-					}
-					/** The same node object until the row's content other than its clock changes, so a revisit does not reset the terminal's clock. */
-					override describe(cx: DescribeContext): NativeNode {
-						const row = this.#current();
-						if (!row) return this.#node ?? super.describe(cx);
-						const at = now();
-						// Everything but the clocks is in the row, so a revisit keeps the node and Tern keeps counting the ages itself.
-						const key = JSON.stringify(row);
-						if (key !== this.#key || !this.#node) {
-							this.#key = key;
-							this.#node = nativeRow(mod, row, at);
-						}
-						return this.#node;
-					}
-				}
-				for (const { id, kind } of this.#model.rows) {
-					root.addChild(new Row(ui, () => this.#model.rows.find(r => r.id === id), kind === "waiting"));
-				}
-				if (this.#model.overflow > 0) root.addChild(new tui.Text(theme.fg("muted", overflowText(this.#model.overflow)), 1, 0));
-				return root;
-			},
-			{ placement: "aboveEditor" },
-		);
+		// Mounted once: the nodes read the model signal, so a change repaints them in place.
+		if (this.#shown === "tui") return;
+		this.#shown = "tui";
+		this.#host.ui.setWidget(WIDGET_KEY, this.#liveWidget, { placement: "aboveEditor" });
 	}
+
+	readonly #liveWidget: ExtensionUiFactory = () => kit.col(() => widgetNodes(this.#model(), this.#now()));
 
 	/** Recomputes the footer status from the watched threads and the inbox's unread count. */
 	refreshStatus(): void {

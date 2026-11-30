@@ -1,6 +1,6 @@
 /**
  * The extension entry. It imports nothing at runtime but `node:` built-ins: the rest of the plugin (`./main`) imports host
- * modules that only omp 18.12.3 and newer provide (job manager, job widgets, ...). On an older omp those imports resolve
+ * modules that only omp 19.3.0 and newer provide (reactive pi-tui nodes, the job-widget details, ...). On an older omp those imports resolve
  * into this repository's `node_modules`, which needs native packages only the omp binary carries, and the extension would
  * fail to load with an error that explains nothing. Loading `./main` lazily keeps this entry loadable on any omp, so it
  * can say what is wrong: that the omp is older than the minimum when it is, and otherwise the error itself, which is then
@@ -19,7 +19,7 @@ export interface MainModule {
 export type MainLoader = () => Promise<MainModule>;
 
 /** The oldest omp the plugin supports. */
-export const MIN_OMP_VERSION = "18.12.3";
+export const MIN_OMP_VERSION = "19.3.0";
 
 /** The first line of a failure, for one sentence. */
 function firstLine(error: unknown): string {
@@ -27,7 +27,7 @@ function firstLine(error: unknown): string {
 	return text.split("\n", 1)[0] ?? "";
 }
 
-/** `[major, minor, patch]` of a version such as `18.12.3` or `18.12.3-dev.4`; undefined for anything else. */
+/** `[major, minor, patch]` of a version such as `19.3.0` or `19.3.0-dev.4`; undefined for anything else. */
 function release(version: string): [number, number, number] | undefined {
 	const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
 	return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined;

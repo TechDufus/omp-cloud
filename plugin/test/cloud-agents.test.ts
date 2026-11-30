@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AGENT_IDS } from "../src/cards";
 import { CloudAgents, CloudSession, IRC_CAPABILITY, SHIM_MEMBERS, turnPayload, type AgentsClient } from "../src/cloud-agents";
 import { CloudError } from "../src/errors";
@@ -252,7 +252,7 @@ describe("registry ref", () => {
 });
 
 describe("session shim", () => {
-	const UNDEFINED_WHEN_IDLE = ["runStartedAt", "sessionFile", "servingModel", "baseSystemPrompt", "agent.state.streamMessage", "promptCacheEntry", "extensionRunner"];
+	const UNDEFINED_WHEN_IDLE = ["runStartedAt", "sessionFile", "servingModel", "baseSystemPrompt", "agent.state.messages", "extensionRunner", "ttsrManager"];
 
 	/** `path` of `root`: the object that holds the last member, and the member. */
 	function member(root: unknown, path: string): { owner: unknown; value: unknown } {

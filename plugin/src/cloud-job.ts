@@ -4,13 +4,19 @@
  * the live job of a running turn and the `/cloud list` tile of the same thread read the same.
  */
 
-import { getContextMeterThresholds } from "@oh-my-pi/pi-tui/chrome/context-thresholds";
-import type { JobTile, JobWidgetBarsBlock, JobWidgetBlock, JobWidgetGridBlock, JobWidgetHeadline, JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
+import type { JobWidgetBarsBlock, JobWidgetBlock, JobWidgetGridBlock, JobWidgetHeadline, JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
 import { isRecord } from "./guards";
 import { clip, formatCost, formatDuration, formatTokens } from "./format";
 import type { PendingQuestion, ThreadActivity, ThreadLatest, ThreadSummary, ThreadTurn, TurnState } from "./types";
+import type { JobTile } from "./job-tiles";
 
 type TspTone = JobWidgetGridBlock["items"][number]["tone"];
+
+/** Where omp's context meter turns warning (`warn`) and error (`bad`), as shares of the window: 50% or 150k tokens, 90% or 500k, whichever comes first. omp keeps the rule in `ui/status/format.ts`, which a compiled omp does not serve. */
+export function contextMeterThresholds(window: number): { warn: number; bad: number } {
+	const share = (percent: number, tokens: number): number => Math.min(percent, (tokens / window) * 100) / 100;
+	return { warn: share(50, 150_000), bad: share(90, 500_000) };
+}
 
 /**
  * What the job functions read of a thread: a thread summary has all of it, a thread detail too, and so does a list
@@ -200,7 +206,7 @@ export function cloudJobWidget(thread: CloudJobThread, now: number): JobWidgetVi
 	}
 	if (context !== null && known) {
 		const share = context.tokens / context.window;
-		const { warn, bad } = getContextMeterThresholds(context.window);
+		const { warn, bad } = contextMeterThresholds(context.window);
 		blocks.push({
 			kind: "meter",
 			label: "context",

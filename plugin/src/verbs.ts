@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { cfgAskNotify, cfgCompletionNotify, cfgErrorNotify, cfgTerminalProgramStatus } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { isTerminalHeadless } from "@oh-my-pi/pi-utils";
+import { notifyTerminal, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { answerSummary, answerThread, AutoAsker, askUser, parseAnswerText, pendingQuestions, usesNativeDialog } from "./answer";
 import { CloudClient, quickTuning, type ClientTuning } from "./api";
 import { CloudError, cloudErrorText } from "./errors";
@@ -12,7 +13,7 @@ import { openPath } from "@oh-my-pi/pi-coding-agent/utils/open";
 import { copyToClipboard } from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { fullAccess, youLine } from "./access";
 import { capacityLine, readCapacity } from "./capacity";
-import { DETAILS_REPLY_MAX, inventoryCard, loginCard, noticeCard, patternProviders, QUESTIONS, updateCard, type CardAct, type CardActions, type NoticeCard, type TuiModule } from "./cards";
+import { DETAILS_REPLY_MAX, inventoryCard, loginCard, noticeCard, patternProviders, QUESTIONS, updateCard, type CardAct, type CardActions, type NoticeCard } from "./cards";
 import { cloudLines, knownClouds, readConfig, resolveConnection, setDefaultCloud, statusLines, tilde, type CloudConfig, type CloudsView, type Connection, type ConnectionSource, type DeliverMode, type Env } from "./config";
 import { CLOUD_SOURCES, completions, parseCommand, shortName, USAGE_CONNECT, USAGE_LOGIN, type Command, type Completion } from "./commands";
 import { runConnect, type ConnectOutcome } from "./connect";
@@ -166,7 +167,6 @@ export class Cloud implements CardActions, ToolCloud {
 	readonly #deliver: Deliverer;
 	/** The registry refs of the followed threads: omp's `agent://`, `history://` and IRC reach the cloud through them. */
 	readonly #agents: CloudAgents;
-	#tui: TuiModule | undefined;
 	#threads: ThreadSummary[] = [];
 	#watcher: Watcher | undefined;
 	#watcherKey = "";
@@ -205,8 +205,8 @@ export class Cloud implements CardActions, ToolCloud {
 	readonly #tuning: ClientTuning;
 
 	/**
-	 * `open` launches the user's browser; `terminal` is where notifications and OSC 7501 records go (the host's terminal, once pi-tui
-	 * is loaded, by default); `tuning` is the clients' retry schedule (production keeps the default; a test shortens it).
+	 * `open` launches the user's browser; `terminal` is where notifications and OSC 7501 records go (the host's terminal by
+	 * default); `tuning` is the clients' retry schedule (production keeps the default; a test shortens it).
 	 */
 	constructor(
 		pi: PiHost,
@@ -224,10 +224,10 @@ export class Cloud implements CardActions, ToolCloud {
 		this.#open = open;
 		this.#home = home;
 		const sink: TerminalSink = terminal ?? {
-			notify: n => this.#tui?.TERMINAL.sendNotification(n),
+			notify: notifyTerminal,
 			// OSC 7501 goes through pi-tui's writer, which never tears a frame, and only to a real terminal.
 			write: sequence => {
-				if (process.stdout.isTTY && !isTerminalHeadless()) this.#tui?.writeTerminalSequence(sequence);
+				if (process.stdout.isTTY && !isTerminalHeadless()) writeTerminalSequence(sequence);
 			},
 		};
 		this.#programStatus = new ProgramStatus({
@@ -289,11 +289,6 @@ export class Cloud implements CardActions, ToolCloud {
 		this.#autoAsk.close();
 		this.#agents.dispose();
 		this.stopPreviews();
-	}
-
-	/** The host's pi-tui, once imported; the hub overlay and the live widget need it. */
-	setTui(tui: TuiModule | undefined): void {
-		this.#tui = tui;
 	}
 
 	/** Synchronous completion from the in-memory thread cache; never touches the network. */
@@ -376,7 +371,6 @@ export class Cloud implements CardActions, ToolCloud {
 			// The watcher follows threads for as long as they run: it keeps the full retry schedule whichever command built it.
 			const steady = clientFor(s.conn, this.#tuning);
 			this.#watcher = new Watcher(ctx, steady, this.#watchSink(steady), undefined, {
-				tui: () => this.#tui,
 				jobs,
 				agents: this.#agents,
 				unread: () => this.#inbox.unread,
@@ -889,9 +883,8 @@ export class Cloud implements CardActions, ToolCloud {
 			const { device } = await s.client.whoami();
 			if (device && !fullAccess({ device })) throw new UserError(`☁ /cloud pair needs full access; this device (${device.name}) has threads-only access`);
 		}
-		const tui = this.#tui;
 		const custom = ctx.ui.custom?.bind(ctx.ui);
-		if (ctx.mode !== "tui" || !custom || !tui) throw new UserError(PAIR_NEEDS_UI);
+		if (ctx.mode !== "tui" || !custom) throw new UserError(PAIR_NEEDS_UI);
 		let offer: PairingOffer;
 		try {
 			offer = await s.client.createPairingOffer();
@@ -901,22 +894,25 @@ export class Cloud implements CardActions, ToolCloud {
 			}
 			throw e;
 		}
-		let built = false;
+		// The factory runs only where the host can show an overlay; whatever it built is stopped when the overlay ends.
+		const made: PairComponent[] = [];
 		let outcome: PairOutcome | undefined;
 		try {
 			outcome = await custom<PairOutcome | undefined>(
-				(tuiHost, theme, _keybindings, done) => {
-					built = true;
-					const pair = new PairComponent({ api: s.client, offer, theme, tui, copy: copyToClipboard, requestRender: () => tuiHost.requestRender(), done });
+				(_ui, _theme, _keybindings, done) => {
+					const pair = new PairComponent({ api: s.client, offer, copy: copyToClipboard, done });
+					made.push(pair);
 					pair.start();
-					return pair;
+					return pair.view;
 				},
-				{ overlay: true, overlayOptions: { anchor: "center", width: "92%", maxHeight: "92%", minWidth: 60 } },
+				{ overlay: true },
 			);
 		} catch (e) {
-			if (built) throw e;
+			if (made.length > 0) throw e;
+		} finally {
+			for (const pair of made) pair.dispose();
 		}
-		if (!built) {
+		if (made.length === 0) {
 			await s.client.cancelPairing(offer.id).catch(() => {});
 			throw new UserError(PAIR_NEEDS_UI);
 		}
@@ -992,16 +988,15 @@ export class Cloud implements CardActions, ToolCloud {
 
 	/** The overlay hub in a TUI; elsewhere (RPC, a UI without overlays) an inventory card. */
 	async #hub(ctx: CommandHost, s: Session): Promise<void> {
-		const tui = this.#tui;
 		const custom = ctx.ui.custom?.bind(ctx.ui);
-		if (ctx.mode !== "tui" || !custom || !tui) return this.#inventory(ctx, s);
+		if (ctx.mode !== "tui" || !custom) return this.#inventory(ctx, s);
 		for (;;) {
-			let built = false;
+			// The factory runs only where the host can show an overlay; whatever it built is stopped when the overlay ends.
+			const made: HubComponent[] = [];
 			let result: HubResult | undefined;
 			try {
 				result = await custom<HubResult | undefined>(
-					(tuiHost, theme, _keybindings, done) => {
-						built = true;
+					(_ui, _theme, _keybindings, done) => {
 						const hub = new HubComponent({
 							serverHost: serverHostOf(s.conn.paired),
 							// Explicit arrows: the hub hands `events` to the follower as a bare function.
@@ -1015,21 +1010,21 @@ export class Cloud implements CardActions, ToolCloud {
 								thread: id => s.client.thread(id),
 								events: (id, o) => s.client.events(id, o),
 							},
-							theme,
-							tui,
-							requestRender: () => tuiHost.requestRender(),
 							done,
 							inbox: this.#inbox,
 						});
+						made.push(hub);
 						hub.start();
-						return hub;
+						return hub.view;
 					},
-					{ overlay: true, overlayOptions: { anchor: "center", width: "92%", maxHeight: "92%", minWidth: 60 } },
+					{ overlay: true },
 				);
 			} catch (e) {
-				if (built) throw e;
+				if (made.length > 0) throw e;
+			} finally {
+				for (const hub of made) hub.dispose();
 			}
-			if (!built) return this.#inventory(ctx, s);
+			if (made.length === 0) return this.#inventory(ctx, s);
 			if (!result) return;
 			if (!(await this.#hubAction(ctx, s, result))) return;
 		}

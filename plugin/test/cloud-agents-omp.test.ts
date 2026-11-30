@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobError, AsyncJobManager, type AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { cancelAgentRegistration, executeCancel } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -15,17 +15,18 @@ import { artifactsDirsFromRegistry, resetRegisteredArtifactDirsForTests } from "
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
+import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
-import { formatSessionHistoryMarkdown } from "@oh-my-pi/pi-coding-agent/session/session-history-format";
+import { AGENT_KILL_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { renderTranscriptMessages } from "@oh-my-pi/pi-coding-agent/session/transcript-view";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { CoordinationDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
-import { aggregateCost, aggregateMetrics, hubFallbackStatsSession, hubRowMetrics, type AgentMetrics } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
-import type { ObservableSession } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
-import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
+import { aggregateCost, aggregateMetrics, hubFallbackStatsSession, hubRowMetrics, type AgentMetrics } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
+import type { ObservableSession } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { CloudError } from "../src/errors";
 import { isRecord } from "../src/guards";
 import { CloudAgents, IRC_CAPABILITY, planModeFromEntries, type AgentsClient } from "../src/cloud-agents";
@@ -104,6 +105,11 @@ class FakeSession {
 		return "injected";
 	}
 
+	/** omp's `AgentSession.hasIrcInterrupts()`: a queued IRC message that ends a `wait`; none here. */
+	hasIrcInterrupts(): boolean {
+		return false;
+	}
+
 	emitIrcRelayObservation(record: unknown): void {
 		this.relays.push(record);
 	}
@@ -167,7 +173,7 @@ interface Delivered {
 
 interface Rig {
 	agents: CloudAgents;
-	registry: AgentRegistry;
+	registry: AgentRegistryApi;
 	router: InternalUrlRouter;
 	dir: string;
 	client: FakeClient;
@@ -201,7 +207,7 @@ async function rig(opts: RigOptions = {}): Promise<Rig> {
 	const registry = AgentRegistry.global();
 	const dir = await tmp("omp-cloud-agents-");
 	const main = new FakeSession();
-	if (opts.main !== false) registry.register({ id: "Main", displayName: "Main", kind: "main", session: main as unknown as AgentSession, status: "running" });
+	if (opts.main !== false) registry.register({ id: "Main", displayName: "Main", kind: "main", session: main as unknown as AgentSessionHandle, status: "running" });
 	const client = fakeClient();
 	const follows: string[] = [];
 	const warns: string[] = [];
@@ -259,7 +265,7 @@ afterEach(async () => {
 });
 
 /** The ref's session as the shim, typed for what the tests read of it. */
-function shimOf(r: Rig, id = AGENT): AgentSession {
+function shimOf(r: Rig, id = AGENT): AgentSessionHandle {
 	const session = r.registry.get(id)?.session;
 	if (!session) throw new Error(`no session for ${id}`);
 	return session;
@@ -268,7 +274,12 @@ function shimOf(r: Rig, id = AGENT): AgentSession {
 /** `agent://<id>` or `history://<id>` as omp's router resolves it. */
 async function read(r: Rig, url: string): Promise<{ content: string; notes: string[]; sourcePath: string | undefined }> {
 	const resource = await r.router.resolve(url);
-	return { content: resource.content, notes: resource.notes ?? [], sourcePath: resource.sourcePath };
+	return { content: resource.content.toString(), notes: resource.notes ?? [], sourcePath: resource.sourcePath };
+}
+
+/** What omp's own `history://<id>` renders of `messages`: a bare URL shows every turn, user and assistant text whole, no budget. */
+function historyOf(messages: AgentMessage[], title: string): string {
+	return renderTranscriptMessages(messages, { budget: Number.POSITIVE_INFINITY, detail: { user: "full", assistant: "full", thinking: "omit", call: "normal", result: "omit" }, turns: undefined, window: undefined, title: `# ${title}` }).text;
 }
 
 /** What `write agent://<to>` does: omp's own `executeSend` from `from`. */
@@ -379,7 +390,7 @@ describe("artifacts: agent:// and history:// through omp's handlers", () => {
 		expect(history.content).toContain("fix the greeting bug");
 		expect(history.content).toContain("Reading the greeting module");
 		expect(history.content).toContain("! bash: exit 1");
-		expect(history.content).toBe(formatSessionHistoryMarkdown(shimOf(r).messages, { title: `${AGENT} (running)` }));
+		expect(history.content).toBe(historyOf(shimOf(r).messages, `${AGENT} (running)`));
 	});
 
 	test("history:// renders a finished thread's turns, an IRC turn marked with its sender", async () => {
@@ -392,7 +403,7 @@ describe("artifacts: agent:// and history:// through omp's handlers", () => {
 		expect(history.content).toContain("All done.");
 		expect(history.content).toContain("[irc from Planner] also the farewell");
 		expect(history.content).toContain("Second reply.");
-		expect(history.content).toBe(formatSessionHistoryMarkdown(shimOf(r).messages, { title: `${AGENT} (idle)` }));
+		expect(history.content).toBe(historyOf(shimOf(r).messages, `${AGENT} (idle)`));
 	});
 
 	test("history:// renders the exported conversation after ingest, and a turn that runs after it", async () => {
@@ -407,7 +418,7 @@ describe("artifacts: agent:// and history:// through omp's handlers", () => {
 		expect(exported.content).toContain("Fixed greet.ts and its test.");
 		// The conversation replaces the turns' own summaries.
 		expect(exported.content).not.toContain("All done.");
-		expect(exported.content).toBe(formatSessionHistoryMarkdown(shimOf(r).messages, { title: `${AGENT} (idle)` }));
+		expect(exported.content).toBe(historyOf(shimOf(r).messages, `${AGENT} (idle)`));
 
 		const next = second("running");
 		r.agents.observe(next);
@@ -529,7 +540,7 @@ describe("write agent://<id> through omp's executeSend", () => {
 		expect(r.client.messages).toEqual([{ thread: ID, text: "one" }]);
 
 		const archived = await rig({ main: false });
-		archived.registry.register({ id: "Main", displayName: "Main", kind: "main", session: archived.main as unknown as AgentSession, status: "running" });
+		archived.registry.register({ id: "Main", displayName: "Main", kind: "main", session: archived.main as unknown as AgentSessionHandle, status: "running" });
 		archived.client.capabilityError = unavailable({ code: "version_skew", message: "the service does not support IRC" });
 		archived.agents.observe(ended("done", {}, { id: "cccccck2k2k2", archivedAt: "2026-01-02T00:00:00Z" }));
 		expect(textOf(await executeSend({ registry: archived.registry, senderId: "Main" }, { to: archived.agents.agentId("cccccck2k2k2") ?? "", message: "wake" }))).toContain("was parked; revived");
@@ -600,7 +611,7 @@ describe("write agent://<id> through omp's executeSend", () => {
 	test("a message from another agent goes with that sender and makes it the agent's parent; the main UI is shown the exchange", async () => {
 		const r = await rig();
 		const planner = new FakeSession();
-		r.registry.register({ id: "Planner", displayName: "Planner", kind: "sub", session: planner as unknown as AgentSession, status: "running" });
+		r.registry.register({ id: "Planner", displayName: "Planner", kind: "sub", session: planner as unknown as AgentSessionHandle, status: "running" });
 		r.agents.observe(running());
 		r.client.answer = async (_t, m) => ({ receipt: "injected", id: m.id ?? "", turn: null });
 
@@ -633,13 +644,9 @@ describe("write agent://<id> through omp's executeSend", () => {
 	});
 });
 
-/** With omp 18.12.5's `unansweredSends`: the agents `from` messaged that have not answered. Older omp has none, and nothing is asserted. */
+/** The agents `from` messaged that have not answered, as omp's bus reports them. */
 function unansweredOf(from: string, expected: string[]): void {
-	const bus = IrcBus.global();
-	const call: unknown = Reflect.get(bus, "unansweredSends");
-	if (typeof call !== "function") return;
-	const sends: unknown = call.call(bus, from, 0);
-	expect(Array.isArray(sends) ? sends.map(s => (isRecord(s) ? s.to : undefined)) : sends).toEqual(expected);
+	expect(IrcBus.global().unansweredSends(from, 0).map(send => send.to)).toEqual(expected);
 }
 
 describe("inbound IRC: a message the cloud agent sends reaches its recipient's session once", () => {
@@ -677,7 +684,7 @@ describe("inbound IRC: a message the cloud agent sends reaches its recipient's s
 	test("an addressed local agent gets it; an unknown address falls back to the parent", async () => {
 		const r = await rig();
 		const reviewer = new FakeSession();
-		r.registry.register({ id: "Reviewer", displayName: "Reviewer", kind: "sub", session: reviewer as unknown as AgentSession, status: "running" });
+		r.registry.register({ id: "Reviewer", displayName: "Reviewer", kind: "sub", session: reviewer as unknown as AgentSessionHandle, status: "running" });
 		const d = running();
 		r.agents.observe(d);
 		r.agents.event(d, ircEvent(5, { id: "m-3", to: "Reviewer" }));
@@ -1105,7 +1112,7 @@ describe("cancel against teardown", () => {
 	test("a session without the getter (or no Main) reads as not transitioning: the cancel stops", async () => {
 		const r = await rig({ main: false });
 		expect(r.agents.ownerTransitioning()).toBe(false);
-		r.registry.register({ id: "Main", displayName: "Main", kind: "main", session: {} as unknown as AgentSession, status: "idle" });
+		r.registry.register({ id: "Main", displayName: "Main", kind: "main", session: {} as unknown as AgentSessionHandle, status: "idle" });
 		expect(r.agents.ownerTransitioning()).toBe(false);
 	});
 
@@ -1121,7 +1128,7 @@ describe("cancel against teardown", () => {
 			AgentRegistry.resetGlobalForTests();
 			const bare = await rig({ main: false });
 			expect(bare.agents.ownerPlanning()).toBeUndefined();
-			bare.registry.register({ id: "Main", displayName: "Main", kind: "main", session: {} as unknown as AgentSession, status: "idle" });
+			bare.registry.register({ id: "Main", displayName: "Main", kind: "main", session: {} as unknown as AgentSessionHandle, status: "idle" });
 			expect(bare.agents.ownerPlanning()).toBeUndefined();
 		});
 
@@ -1219,7 +1226,7 @@ describe("cancel against teardown", () => {
 	test("omp's cancelAgentRegistration, the kill of an agent without a job: aborts the turn, disposes the session, drops the ref", async () => {
 		const r = await rig();
 		r.agents.observe(running());
-		const outcome = await cancelAgentRegistration(session(r), "Main", AGENT);
+		const outcome = await cancelAgentRegistration(session(r), "Main", AGENT, AGENT_KILL_LABEL);
 		expect(outcome).toMatchObject({ id: AGENT, status: "cancelled" });
 		expect(r.client.stops).toEqual([ID]);
 		expect(r.registry.get(AGENT)).toBeUndefined();
@@ -1232,14 +1239,14 @@ describe("cancel against teardown", () => {
 	test("a kill of an agent another agent owns is refused by omp", async () => {
 		const r = await rig();
 		r.agents.observe(running());
-		const outcome = await cancelAgentRegistration(session(r), "Planner", AGENT);
+		const outcome = await cancelAgentRegistration(session(r), "Planner", AGENT, AGENT_KILL_LABEL);
 		expect(outcome.status).toBe("not_found");
 		expect(r.client.stops).toEqual([]);
 		expect(r.registry.get(AGENT)).toBeDefined();
 	});
 });
 
-describe("the Agent Hub's row of a cloud agent: pi-tui's own projection of it", () => {
+describe("the Agent Hub's row of a cloud agent: omp's own projection of it", () => {
 	const PROGRESS = "task:subagent:progress";
 	const t0 = Date.parse("2026-10-19T10:00:00Z");
 	const usage = (seq: number, turnId: number, cost: number): ThreadEvent => event(seq, { kind: "usage", turn: turnId, at: new Date(t0 + seq * 1000).toISOString(), text: JSON.stringify({ input: 100, output: 20, cacheRead: 900, cacheWrite: 30, cost, model: "m", stopReason: "toolUse", context: { tokens: 1050, window: 128_000 } }) });
@@ -1252,7 +1259,7 @@ describe("the Agent Hub's row of a cloud agent: pi-tui's own projection of it", 
 		r.jobs.event(d, log, e);
 	}
 
-	/** The row the hub draws for `AGENT`: pi-tui's `hubRowMetrics` over what `aggregateMetrics` caches of the ref's session, with the job's last progress frame as the Subagents observer holds it. */
+	/** The row the hub draws for `AGENT`: omp's `hubRowMetrics` over what `aggregateMetrics` caches of the ref's session, with the job's last progress frame as the Subagents observer holds it. */
 	function hubRow(r: Rig) {
 		const ref = r.registry.get(AGENT);
 		if (!ref) throw new Error("no ref");
@@ -1263,7 +1270,7 @@ describe("the Agent Hub's row of a cloud agent: pi-tui's own projection of it", 
 		const rows = [ref];
 		const observedById = new Map(observed ? [[AGENT, observed]] : []);
 		aggregateMetrics({ rows, observedById, metricsFor: (row, obs) => hubRowMetrics(row, obs, sessionMetrics), fallbackStatsSession: hubFallbackStatsSession, sessionMetrics, refreshFallback: true });
-		return { row: hubRowMetrics(ref, observed, sessionMetrics), progress, total: aggregateCost({ rows, observedById, sessionCosts: new WeakMap() }) };
+		return { row: hubRowMetrics(ref, observed, sessionMetrics), progress, total: aggregateCost({ rows, observedById, sessionCosts: new WeakMap() }).cost };
 	}
 
 	test("a turn that has not ended: the row's cost is the job tile's, not the thread's metrics, which hold finished turns only", async () => {

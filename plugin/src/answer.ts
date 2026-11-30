@@ -1,6 +1,6 @@
 /** Answering the questions a cloud agent asks: finding the pending ones, parsing typed answers, prompting. */
 
-import type { ExtensionAskDialogResultItem } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
+import type { ExtensionAskDialogResultItem } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/ask-dialog";
 import type { CloudClient } from "./api";
 import { clip } from "./format";
 import { CloudError } from "./errors";

@@ -5,7 +5,7 @@
  * jobs panel) asks the manager's `widgets` registry for `view(job)`. Omp's registry (a `JobWidgetRegistry` in the manager's
  * `widgets` slot, not an extension API) writes a widget from a job's text with a cheap `widget`-role model, so a job's
  * `widgetInputs` feed only that author, and it has no hook for a view a job already knows. A cloud job's own view is
- * therefore put in front of it: a wrapper registry answers for the ids it holds views of and gives every other job,
+ * therefore put in front of it: a wrapper registry answers for the ids it holds views of (and gives them no caption) and gives every other job,
  * `subscribe`, `forget` and `dispose` to the registry omp installed. The wrapper stands in `manager.widgets` itself, because
  * omp sets the slot to `undefined` when it shuts the manager down and may replace the registry: the new one is wrapped too.
  * Without a registry (`async.widgets` off, a host without jobs) nothing is installed and nothing changes.
@@ -13,7 +13,7 @@
 
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { JobWidgetRegistry } from "@oh-my-pi/pi-coding-agent/job-widgets/types";
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
+import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
 
 /** What of omp's job manager the wrapper reaches: the registry slot. */
 export interface WidgetHost {
@@ -70,6 +70,15 @@ class CloudWidgetRegistry implements JobWidgetRegistry {
 
 	view(job: AsyncJob): JobWidgetView | undefined {
 		return this.views.get(job.id) ?? this.#inner.view(job);
+	}
+
+	/** A caption is omp's one line on what a command does; a cloud job's own view already carries its stage and has no command. */
+	caption(job: AsyncJob): string | undefined {
+		return this.views.get(job.id) === undefined ? this.#inner.caption(job) : undefined;
+	}
+
+	requestCaption(job: AsyncJob): void {
+		if (this.views.get(job.id) === undefined) this.#inner.requestCaption(job);
 	}
 
 	subscribe(listener: () => void): () => void {

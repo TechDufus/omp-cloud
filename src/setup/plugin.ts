@@ -385,8 +385,8 @@ async function linkedVersion(dir: string): Promise<string> {
 	}
 }
 
-/** The oldest omp that can load the plugin (`AGENTS.md`: the plugin needs omp 18.12.3 or newer). */
-const PLUGIN_MIN_OMP = "18.12.3";
+/** The oldest omp that can load the plugin (`MIN_OMP_VERSION` in `plugin/src/index.ts`: omp 19.3.0 or newer). */
+const PLUGIN_MIN_OMP = "19.3.0";
 
 /** `plugin.loads`: the host omp, started in RPC mode, lists the real `/cloud` (`plugin-probe.ts`). */
 async function loadStep(omp: HostOmp, version: string, probe: (ompPath: string) => Promise<LoadVerdict>): Promise<StepResult> {

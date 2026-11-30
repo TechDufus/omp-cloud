@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import type { Component, DescribeContext, NativeNode, TUI, Theme } from "@oh-my-pi/pi-tui";
-import { loadTui, type TuiModule } from "../src/cards";
+import type { ExtensionUiHost } from "@oh-my-pi/pi-coding-agent";
+import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { PendingQuestion, ThreadDetail, ThreadEvent, ThreadPhase, ThreadTurn } from "../src/types";
 import { rowSegments, Watcher, widgetLines, widgetModel, WIDGET_MAX_ROWS, type WatchApi, type WidgetThread } from "../src/watch";
 import { detail as buildDetail, event, pending, turn } from "./builders";
 import { Feed } from "./feed";
 import { fakeHost, lastLines, until, type FakeHost } from "./fakes";
+import { paint, tree, type Tree } from "./ui-tree";
 
 const ID = "aaaaaak3x9fa";
 const NOW = Date.parse("2026-01-01T00:05:00Z");
@@ -157,7 +158,7 @@ interface Made {
 	set(d: ThreadDetail): void;
 }
 
-function make(initial: ThreadDetail[], opts: { mode?: string; tui?: () => TuiModule | undefined; now?: () => number } = {}): Made {
+function make(initial: ThreadDetail[], opts: { mode?: string; now?: () => number } = {}): Made {
 	const f = fakeHost({ mode: opts.mode });
 	const feed = new Feed();
 	const details = new Map(initial.map(d => [d.id, d]));
@@ -171,7 +172,7 @@ function make(initial: ThreadDetail[], opts: { mode?: string; tui?: () => TuiMod
 		},
 		events: feed.source,
 	};
-	const w = new Watcher(f.host, api, undefined, { backoffMs: () => 1 }, { tui: opts.tui, now: opts.now ?? (() => NOW) });
+	const w = new Watcher(f.host, api, undefined, { backoffMs: () => 1 }, { now: opts.now ?? (() => NOW) });
 	return { f, feed, w, fetched: () => n, set: d => void details.set(d.id, d) };
 }
 
@@ -251,153 +252,123 @@ describe("the widget in a host without a TUI", () => {
 		expect(next.widgets).toHaveLength(1);
 		expect(f.widgets).toHaveLength(1);
 	});
-
-	test("a TUI host whose pi-tui could not be imported gets plain lines", async () => {
-		const { f, w } = make([working()], { mode: "tui", tui: () => undefined });
-		await w.watch(ID);
-		expect(lastLines(f)).toEqual(["☁ k3x9fa · Add Greet · 2m00s · working"]);
-	});
 });
 
 // ---------------------------------------------------------------------------
-// The TUI widget
+// The live widget in a TUI: one `agent` row per thread, repainted from a signal
 // ---------------------------------------------------------------------------
 
-/** Colours show as tags, so a test can see what was styled. */
-const theme = { fg: (c: string, t: string) => `<${c}>${t}</${c}>`, bold: (t: string) => t } as unknown as Theme;
-const stripTags = (s: string): string => s.replace(/<\/?\w+>/g, "");
-
 interface TuiRig extends Made {
-	tui: TuiModule;
-	/** `setWidget` calls with a component factory. */
+	/** `setWidget` calls with a factory. */
 	mounts: () => number;
-	renders: () => number;
-	/** What omp holds for the widget key: the component its factory built, until it is replaced or cleared. */
-	mounted: () => (Component & { dispose?(): void }) | undefined;
-	/** The rows as drawn: styled text, one per loader or text child. */
+	/** What omp holds for the widget key: the root node its factory built, until it is replaced or cleared. */
+	mounted: () => UiNode;
+	/** The mounted widget as data. */
+	view: () => Tree;
+	/** The mounted widget as a plain terminal paints it, one string per row. */
 	drawn: () => string[];
-	loaders: () => InstanceType<TuiModule["Loader"]>[];
 }
 
-async function tuiRig(initial: ThreadDetail[], now?: () => number): Promise<TuiRig> {
-	const tui = await loadTui();
-	if (!tui) throw new Error("the host pi-tui is required for the widget tests");
-	const made = make(initial, { mode: "tui", tui: () => tui, now });
-	let renders = 0;
+function tuiRig(initial: ThreadDetail[], now?: () => number): TuiRig {
+	const made = make(initial, { mode: "tui", now });
 	let mounts = 0;
-	let mounted: (Component & { dispose?(): void }) | undefined;
-	const ui = { requestRender: () => void renders++, requestComponentRender: () => {}, synchronizedOutput: false, lastFrameCostMs: 0 } as unknown as TUI;
-	// What omp does: dispose the widget a key held before setting or clearing it.
+	let mounted: UiNode | undefined;
+	const ui = { requestRender: () => {}, size: () => ({ columns: 100, rows: 40 }), suspend: run => run() } satisfies ExtensionUiHost;
+	// What omp does: replace or clear what the key held.
 	made.f.host.ui.setWidget = (_key, content) => {
 		made.f.widgets.push(content);
-		mounted?.dispose?.();
 		mounted = undefined;
 		if (typeof content === "function") {
-			mounted = content(ui, theme);
+			const built = content(ui, {} as never);
+			if (typeof built !== "object" || built === null || !("kind" in built)) throw new Error("the widget factory builds one node");
+			mounted = built as UiNode;
 			mounts++;
 		}
 	};
-	return {
-		...made,
-		tui,
-		mounts: () => mounts,
-		renders: () => renders,
-		mounted: () => mounted,
-		drawn: () =>
-			(mounted?.render(200) ?? [])
-				.map(l => l.trim())
-				.filter(l => l !== ""),
-		loaders: () => (mounted as InstanceType<TuiModule["Container"]> | undefined)?.children.filter(c => c instanceof tui.Loader) ?? [],
+	const root = (): UiNode => {
+		if (!mounted) throw new Error("no widget is mounted");
+		return mounted;
 	};
+	return { ...made, mounts: () => mounts, mounted: root, view: () => tree(root()), drawn: () => paint(root(), 100).filter(l => l.trim() !== "") };
 }
 
-// ---------------------------------------------------------------------------
-// The TUI widget on a native (Tern) surface: one `agent` node per row
-// ---------------------------------------------------------------------------
+/** The widget's rows as nodes. */
+const rowsOf = (t: Tree): Tree[] => t.c ?? [];
+const propsOf = (t: Tree | undefined): Record<string, unknown> => ({ ...t?.p });
+const childTexts = (t: Tree | undefined): string[] => (t?.c ?? []).map(c => ((c.p?.spans as { t: string }[] | undefined) ?? []).map(s => s.t).join(""));
 
-const cx = { cols: 100, supports: () => true } as unknown as DescribeContext;
-function describeOf(c: { describe?(cx: DescribeContext): NativeNode | null } | undefined): NativeNode {
-	const described = c?.describe?.(cx);
-	if (!described) throw new Error("the component describes nothing");
-	return described;
-}
-interface AgentView {
-	k: string;
-	key: string;
-	p: Record<string, unknown>;
-	c: { k: string; p: { spans?: { t: string; s?: string }[] } }[];
-}
-/** The node's JSON shape for assertions: `NativeNode` is a union too wide to read props from. */
-const agentOf = (n: NativeNode): AgentView => n as unknown as AgentView;
-const childTexts = (n: NativeNode): string[] => agentOf(n).c.map(c => (c.p.spans ?? []).map(s => s.t).join(""));
-
-describe("the widget on a native (Tern) surface", () => {
+describe("the live widget as nodes", () => {
 	test("a working row is an agent node with the thread's name, task, status, model, running tool and clocks", async () => {
-		const r = await tuiRig([working()]);
+		const r = tuiRig([working()]);
 		await r.w.watch(ID);
 		try {
 			r.feed.push(ID, event(1, { kind: "tool", text: "read Reading project plan", at: "2026-01-01T00:04:30Z" }), event(2, { kind: "tool", text: "bash ls -la", at: "2026-01-01T00:04:40Z" }));
-			await until(() => r.loaders().length === 1 && agentOf(describeOf(r.loaders()[0])).p.tool !== null);
-			const n = agentOf(describeOf(r.loaders()[0]));
-			expect(n.k).toBe("agent");
-			expect(n.key).toBe(ID);
-			expect(n.p).toMatchObject({ name: "k3x9fa", agent: "cloud", task: "Add Greet", status: "running", model: "anthropic/claude-sonnet-5-5", thinking: "thinkingHigh" });
-			expect(n.p.tool).toEqual({ name: "bash", intent: "ls -la", age: 20_000 });
-			expect(n.p.stats).toEqual({ tools: 2, age: 120_000 });
-			expect(n.p.badges).toBeUndefined();
+			await until(() => propsOf(rowsOf(r.view())[0]).tool !== null);
+			const [row] = rowsOf(r.view());
+			expect(row?.k).toBe("agent");
+			expect(row?.key).toBe(ID);
+			expect(row?.p).toMatchObject({ name: "k3x9fa", agent: "cloud", task: "Add Greet", status: "running", model: "anthropic/claude-sonnet-5-5", thinking: "thinkingHigh" });
+			expect(row?.p?.tool).toEqual({ name: "bash", intent: "ls -la", age: 20_000 });
+			expect(row?.p?.stats).toEqual({ tools: 2, age: 120_000 });
+			expect(row?.p?.badges).toBeUndefined();
 			// The running tool is the activity: nothing repeats it as a child.
-			expect(n.c).toEqual([]);
+			expect(row?.c).toBeUndefined();
 		} finally {
 			r.w.unwatch();
 		}
 	});
 
-	test("a revisit returns the same node, even as the clock moves; a progress event replaces it", async () => {
+	test("time passing alone changes nothing, since the terminal counts the ages itself; a progress event repaints in place, with no remount", async () => {
 		let t = NOW;
-		const r = await tuiRig([working()], () => t);
+		const r = tuiRig([working()], () => t);
 		await r.w.watch(ID);
 		try {
-			const row = r.loaders()[0];
-			const first = describeOf(row);
-			expect(describeOf(row)).toBe(first);
-			// Time passing alone must not rebuild: Tern counts the ages itself, a new node would restart them.
+			expect(propsOf(rowsOf(r.view())[0]).stats).toEqual({ age: 120_000 });
 			t += 30_000;
-			expect(describeOf(row)).toBe(first);
+			expect(propsOf(rowsOf(r.view())[0]).stats).toEqual({ age: 120_000 });
 
 			r.feed.push(ID, event(1, { kind: "tool", text: "read Reading project plan", at: "2026-01-01T00:05:20Z" }));
-			await until(() => describeOf(row) !== first);
-			const next = agentOf(describeOf(row));
-			expect(next.p.tool).toEqual({ name: "read", intent: "Reading project plan", age: 10_000 });
-			expect(next.p.stats).toEqual({ tools: 1, age: 150_000 });
+			await until(() => propsOf(rowsOf(r.view())[0]).tool !== null);
+			const [row] = rowsOf(r.view());
+			expect(row?.p?.tool).toEqual({ name: "read", intent: "Reading project plan", age: 10_000 });
+			expect(row?.p?.stats).toEqual({ tools: 1, age: 150_000 });
 			expect(r.mounts()).toBe(1);
+			expect(r.f.widgets).toHaveLength(1);
+			expect(r.fetched()).toBe(1);
 
 			// A reply is not a tool: the tool slot empties and the first line shows as the child.
 			r.feed.push(ID, event(2, { kind: "assistant", text: "\nThe plan has four phases.\nmore" }));
-			await until(() => agentOf(describeOf(row)).p.tool === null);
-			expect(childTexts(describeOf(row))).toEqual(["The plan has four phases."]);
-			expect(agentOf(describeOf(row)).p.stats).toMatchObject({ tools: 1 });
+			await until(() => propsOf(rowsOf(r.view())[0]).tool === null);
+			expect(childTexts(rowsOf(r.view())[0])).toEqual(["The plan has four phases."]);
+			expect(propsOf(rowsOf(r.view())[0]).stats).toMatchObject({ tools: 1 });
+			expect(r.mounts()).toBe(1);
 		} finally {
 			r.w.unwatch();
 		}
 	});
 
-	test("a failing tool is badged; a waiting row has the warning badge and the question as children", async () => {
-		const r = await tuiRig([working()]);
+	test("a failing tool is badged; a waiting row has the warning badge and the question as children, and neither remounts the widget", async () => {
+		const r = tuiRig([working()]);
 		await r.w.watch(ID);
 		try {
 			r.feed.push(ID, event(1, { kind: "tool_error", text: "read: ENOENT a.go" }));
-			await until(() => agentOf(describeOf(r.loaders()[0])).p.badges !== undefined);
-			expect(agentOf(describeOf(r.loaders()[0])).p.badges).toEqual([{ text: "tool failed", tone: "error" }]);
+			await until(() => propsOf(rowsOf(r.view())[0]).badges !== undefined);
+			expect(propsOf(rowsOf(r.view())[0]).badges).toEqual([{ text: "tool failed", tone: "error" }]);
 
 			r.set(waiting(pq({ text: "Which database?\nsqlite or postgres", remaining: 2 })));
 			r.feed.push(ID, event(2, { kind: "question_asked" }));
-			await until(() => r.mounts() === 2);
-			const n = describeOf(r.loaders()[0]);
-			expect(agentOf(n).p.status).toBe("running");
-			expect(agentOf(n).p.tool).toBeNull();
-			expect(agentOf(n).p.badges).toEqual([{ text: "waiting for you", tone: "warning" }]);
-			expect(childTexts(n)).toEqual(["Which database?\nsqlite or postgres (+1 more)", "/cloud answer k3x9fa"]);
-			expect(agentOf(n).c[0]?.p.spans?.[0]?.s).toBe("warning");
+			await until(() => JSON.stringify(propsOf(rowsOf(r.view())[0]).badges) === JSON.stringify([{ text: "waiting for you", tone: "warning" }]));
+			const row = rowsOf(r.view())[0];
+			expect(row?.p?.badges).toEqual([{ text: "waiting for you", tone: "warning" }]);
+			expect(childTexts(row)).toEqual(["Which database?\nsqlite or postgres (+1 more)", "/cloud answer k3x9fa"]);
+			expect((row?.c?.[0]?.p?.spans as { s?: string }[] | undefined)?.[0]?.s).toBe("warning");
+			expect(r.mounts()).toBe(1);
+
+			// Answered: a working row again (its latest activity is still the failed tool).
+			r.set(working());
+			r.feed.push(ID, event(3, { kind: "question_answered" }));
+			await until(() => JSON.stringify(propsOf(rowsOf(r.view())[0]).badges) === JSON.stringify([{ text: "tool failed", tone: "error" }]));
+			expect(r.mounts()).toBe(1);
 		} finally {
 			r.w.unwatch();
 		}
@@ -406,114 +377,36 @@ describe("the widget on a native (Tern) surface", () => {
 	test("a thread still starting is pending and shows its vm activity as the child; a queued turn is pending too", async () => {
 		const queued = turn(1, { state: "queued", startedAt: "", queuedAt: "2026-01-01T00:04:00Z" });
 		const starting = buildDetail({ id: ID, phase: "starting", title: "Add Greet", turns: [queued] });
-		const r = await tuiRig([starting]);
+		const r = tuiRig([starting]);
 		await r.w.watch(ID);
 		try {
-			const row = r.loaders()[0];
-			expect(agentOf(describeOf(row)).p).toMatchObject({ status: "pending", stats: { age: 60_000 } });
-			expect(childTexts(describeOf(row))).toEqual(["preparing the VM"]);
+			expect(propsOf(rowsOf(r.view())[0])).toMatchObject({ status: "pending", stats: { age: 60_000 } });
+			expect(childTexts(rowsOf(r.view())[0])).toEqual(["preparing the VM"]);
 			r.feed.push(ID, event(1, { kind: "vm", turn: null, text: "building the omp 18.12.3 VM template" }));
-			await until(() => childTexts(describeOf(row))[0] === "building the omp 18.12.3 VM template");
-			expect(agentOf(describeOf(row)).p.status).toBe("pending");
+			await until(() => childTexts(rowsOf(r.view())[0])[0] === "building the omp 18.12.3 VM template");
+			expect(propsOf(rowsOf(r.view())[0]).status).toBe("pending");
 		} finally {
 			r.w.unwatch();
 		}
 	});
 
-	test("the overflow row still describes as text", async () => {
-		const ids = ["bbbbbb000001", "bbbbbb000002", "bbbbbb000003", ID];
-		const r = await tuiRig(ids.map(id => buildDetail({ id, phase: "working", title: id, turns: [running(1)] })));
-		for (const id of ids) await r.w.watch(id);
-		try {
-			const last = (r.mounted() as InstanceType<TuiModule["Container"]>).children.at(-1); // the widget is the Container the factory built
-			expect(JSON.stringify(describeOf(last))).toContain("+1 more · /cloud");
-		} finally {
-			r.w.unwatch();
-		}
-	});
-});
-
-describe("the widget in a TUI", () => {
-	test("the factory builds one spinner row per thread; a progress event changes the text and repaints without a remount", async () => {
-		const r = await tuiRig([working()]);
-		await r.w.watch(ID);
-		try {
-			expect(r.mounts()).toBe(1);
-			expect(r.loaders()).toHaveLength(1);
-			await until(() => r.drawn().length === 1);
-			expect(r.drawn()[0]).toContain("<accent>☁ k3x9fa</accent>");
-			expect(stripTags(r.drawn()[0] ?? "")).toEndWith("☁ k3x9fa · Add Greet · 2m00s · working");
-			const repaints = r.renders();
-
-			r.feed.push(ID, event(1, { kind: "tool", text: "read Reading project plan" }));
-			await until(() => stripTags(r.drawn()[0] ?? "").endsWith("· read: Reading project plan"));
-			expect(r.mounts()).toBe(1);
-			expect(r.f.widgets).toHaveLength(1);
-			expect(r.renders()).toBeGreaterThan(repaints);
-			expect(r.fetched()).toBe(1);
-			expect(r.drawn()[0]).toContain("<muted>read: Reading project plan</muted>");
-
-			r.feed.push(ID, event(2, { kind: "tool_error", text: "read: ENOENT a.go" }));
-			await until(() => (r.drawn()[0] ?? "").includes("<error>read: ENOENT a.go</error>"));
-			expect(r.mounts()).toBe(1);
-		} finally {
-			r.w.unwatch();
-		}
-	});
-
-	test("a question turns the row into a `?` row with exactly one remount that disposes the old loader", async () => {
-		const r = await tuiRig([working()]);
-		await r.w.watch(ID);
-		try {
-			const [first] = r.loaders();
-			expect(first?.debugState().running).toBe(true);
-
-			r.set(waiting(pq()));
-			r.feed.push(ID, event(1, { kind: "question_asked" }));
-			await until(() => r.mounts() === 2);
-			await until(() => stripTags(r.drawn()[0] ?? "").includes("asks: Which database?"));
-			expect(first?.debugState().running).toBe(false);
-			expect(r.drawn()[0]).toContain("<warning>?</warning>");
-			expect(r.drawn()[0]).toContain("<warning>asks: Which database?</warning>");
-			expect(stripTags(r.drawn()[0] ?? "")).toEndWith("/cloud answer k3x9fa");
-
-			// More progress on the waiting thread repaints; it does not remount.
-			r.feed.push(ID, event(2, { kind: "assistant", text: "waiting for you" }), event(3, { kind: "turn_started" }));
-			await until(() => r.fetched() >= 3);
-			await until(() => r.feed.of(ID)[0]?.queue.length === 0);
-			expect(r.mounts()).toBe(2);
-
-			// Answered: the row is a spinner again, one more remount.
-			r.set(working());
-			r.feed.push(ID, event(4, { kind: "question_answered" }));
-			await until(() => r.mounts() === 3);
-			expect(r.drawn()[0]).not.toContain("<warning>?</warning>");
-		} finally {
-			r.w.unwatch();
-		}
-	});
-
-	test("rows beyond the cap draw as one muted line; the widget is cleared and every loader stopped when the last thread finishes", async () => {
+	test("rows beyond the cap draw as one muted line; the widget is cleared when the last thread finishes", async () => {
 		const ids = ["bbbbbb000001", "bbbbbb000002", "bbbbbb000003", ID];
 		const all = ids.map(id => buildDetail({ id, phase: "working", title: `job ${id.slice(-1)}`, turns: [running(1)] }));
-		const r = await tuiRig(all);
+		const r = tuiRig(all);
 		for (const id of ids) await r.w.watch(id);
 		try {
-			// Every watch changes the structure until the cap is reached; the fourth thread only adds the overflow row.
-			expect(r.loaders()).toHaveLength(WIDGET_MAX_ROWS);
-			await until(() => r.drawn().length === WIDGET_MAX_ROWS + 1);
-			expect(r.drawn().at(-1)).toBe("<muted>+1 more · /cloud</muted>");
-			// Rows stack: no blank line between them (omp itself puts one spacer above the widget).
-			expect(r.mounted()?.render(200).filter(l => l.trim() === "")).toEqual([]);
-			const loaders = r.loaders();
+			const rows = rowsOf(r.view());
+			expect(rows.map(row => row.k)).toEqual(["agent", "agent", "agent", "text"]);
+			expect(rows.at(-1)?.p?.spans).toEqual([{ t: "+1 more · /cloud", s: "muted" }]);
+			// One mount for the whole run: the later watches repaint it.
+			expect(r.mounts()).toBe(1);
 
 			for (const d of all) {
 				r.set(buildDetail({ id: d.id, phase: "idle", turns: [turn(1, { title: "x", reply: "y" })] }));
 				r.feed.push(d.id, event(1, { kind: "turn_done" }));
 			}
 			await until(() => r.f.widgets.at(-1) === undefined);
-			expect(r.mounted()).toBeUndefined();
-			for (const l of loaders) expect(l.debugState().running).toBe(false);
 			expect(r.f.timeouts).toEqual([]);
 			expect(r.w.watching).toEqual([]);
 		} finally {
@@ -521,13 +414,50 @@ describe("the widget in a TUI", () => {
 		}
 	});
 
-	test("unwatch disposes the loaders", async () => {
-		const r = await tuiRig([working()]);
+	test("unwatch clears the widget", async () => {
+		const r = tuiRig([working()]);
 		await r.w.watch(ID);
-		const loaders = r.loaders();
-		expect(loaders).toHaveLength(1);
+		expect(r.mounts()).toBe(1);
 		r.w.unwatch();
 		expect(r.f.widgets.at(-1)).toBeUndefined();
-		expect(loaders[0]?.debugState().running).toBe(false);
+	});
+});
+
+describe("the live widget in a plain terminal", () => {
+	test("each row is painted with its name, task, activity and age, and a progress event repaints it", async () => {
+		const r = tuiRig([working()]);
+		await r.w.watch(ID);
+		try {
+			expect(r.drawn()).toHaveLength(1);
+			expect(r.drawn()[0]).toContain("k3x9fa");
+			expect(r.drawn()[0]).toContain("Add Greet");
+			expect(r.drawn()[0]).toContain("2m 0s");
+
+			r.feed.push(ID, event(1, { kind: "tool", text: "read Reading project plan" }));
+			await until(() => r.drawn()[0]?.includes("read: Reading project plan") === true);
+			expect(r.mounts()).toBe(1);
+
+			r.set(waiting(pq()));
+			r.feed.push(ID, event(2, { kind: "question_asked" }));
+			await until(() => r.drawn().some(l => l.includes("/cloud answer k3x9fa")));
+			expect(r.drawn().join("\n")).toContain("Which database?");
+			expect(r.drawn().join("\n")).toContain("waiting for you");
+		} finally {
+			r.w.unwatch();
+		}
+	});
+
+	test("rows beyond the cap draw as one line, stacked with no blank row between them", async () => {
+		const ids = ["bbbbbb000001", "bbbbbb000002", "bbbbbb000003", ID];
+		const r = tuiRig(ids.map(id => buildDetail({ id, phase: "working", title: `job ${id.slice(-1)}`, turns: [running(1)] })));
+		for (const id of ids) await r.w.watch(id);
+		try {
+			const rows = paint(r.mounted(), 100);
+			expect(rows.filter(l => l.trim() === "")).toEqual([]);
+			expect(rows).toHaveLength(WIDGET_MAX_ROWS + 1);
+			expect(rows.at(-1)).toBe("+1 more · /cloud");
+		} finally {
+			r.w.unwatch();
+		}
 	});
 });

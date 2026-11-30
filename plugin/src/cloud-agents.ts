@@ -27,9 +27,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as registryHelpers from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import * as internalRouter from "@oh-my-pi/pi-coding-agent/internal-urls/router";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { CloudClient } from "./api";
 import { AGENT_IDS } from "./cards";
 import { cloudJobId } from "./cloud-job";
@@ -204,12 +204,14 @@ interface SessionUsage {
 const NONE: readonly never[] = Object.freeze([]);
 
 /**
- * `agent.state`: the thread's model, thinking level and run state, and nothing local (no tools, no system prompt). `messages`
- * is a new array at each read, which makes the Agent Hub reread its row's metrics from `getSessionStats` rather than reuse a
- * cached scan of an unchanged list.
+ * `agent.state`: the thread's model, thinking level and run state, and nothing local (no tools, no system prompt). It has no
+ * `messages` array on purpose: the Agent Hub counts a row's requests, tokens and tool calls from the assistant messages of an
+ * array it finds there, and a cloud agent's messages carry no usage, so every row would read zero. Without one the hub reads
+ * `getSessionStats` and rereads it each time (there is no list to stamp as unchanged).
  */
 class SessionState {
-	readonly streamMessage: undefined = undefined;
+	readonly streamMessage: null = null;
+	readonly pendingToolCalls: ReadonlySet<string> = new Set();
 	readonly tools: readonly never[] = NONE;
 	readonly systemPrompt: readonly never[] = NONE;
 	readonly #session: Pick<CloudSession, "model" | "thinkingLevel" | "isStreaming">;
@@ -230,8 +232,8 @@ class SessionState {
 		return this.#session.isStreaming;
 	}
 
-	get messages(): unknown[] {
-		return [];
+	get messages(): undefined {
+		return undefined;
 	}
 }
 
@@ -239,85 +241,99 @@ class SessionState {
 const PROBE: IrcMessage = { id: "probe", from: "Main", to: "Probe", body: "ping", ts: 0 };
 
 export const SHIM_MEMBERS: readonly ShimMember[] = [
-	{ path: "isStreaming", kind: "get", consumer: "registry/agent-registry.ts isRunning, markResultAccepted; tools/wait.ts pendingReplies; async/job-control.ts" },
-	{ path: "runStartedAt", kind: "get", consumer: "tools/wait.ts pendingReplies" },
-	{ path: "subscribe", kind: "call", consumer: "tools/wait.ts reply wait; modes/controllers/session-focus-controller.ts", args: () => [() => {}] },
-	{ path: "subscribeRunState", kind: "call", consumer: "registry/agent-registry.ts syncSessionStatus", args: () => [() => {}] },
-	{ path: "deliverIrcMessage", kind: "call", consumer: "irc/bus.ts #deliver", args: () => [PROBE] },
+	{ path: "instanceKey", kind: "get", consumer: "session/agent-session-handle.ts isLocalAgentSession (internal-urls/memory-protocol.ts resolveMemoryCaller)" },
+	{ path: "isStreaming", kind: "get", consumer: "registry/agent-registry.ts; tools/wait.ts pendingReplies; async/job-control.ts; modes/controllers/session-focus-controller.ts" },
+	{ path: "runStartedAt", kind: "get", consumer: "registry/agent-registry.ts isRunning; tools/wait.ts pendingReplies; modes/controllers/session-focus-controller.ts; modes/interactive/status-line.ts, working.ts" },
+	{ path: "ircWakesPending", kind: "get", consumer: "registry/agent-lifecycle.ts" },
+	{ path: "hasPendingWake", kind: "get", consumer: "tools/wait.ts pendingReplies" },
+	{ path: "hasQueuedIrcFrom", kind: "call", consumer: "tools/wait.ts pendingReplies", args: () => ["Main"] },
+	{ path: "hasIrcInterrupts", kind: "call", consumer: "tools/wait.ts handOffMail" },
+	{ path: "subscribe", kind: "call", consumer: "tools/wait.ts reply wait; modes/controllers/session-focus-controller.ts; modes/interactive/status-line.ts", args: () => [() => {}] },
+	{ path: "subscribeRunState", kind: "call", consumer: "registry/agent-registry.ts syncSessionStatus; tools/wait.ts", args: () => [() => {}] },
+	{ path: "deliverIrcMessage", kind: "call", consumer: "irc/bus.ts #deliver; tools/wait.ts handOffMail", args: () => [PROBE] },
 	{ path: "waitForIrcReplies", kind: "call", consumer: "tools/wait.ts reply wait" },
-	{ path: "drainPendingIrcInboxMessages", kind: "call", consumer: "irc/messaging.ts drainPendingInbox", args: () => ["Main", { limit: 1 }] },
 	{ path: "emitIrcRelayObservation", kind: "call", consumer: "irc/bus.ts #relayToMainUi; task/workpool.ts", args: () => [{}] },
-	{ path: "messages", kind: "get", consumer: "internal-urls/agent-protocol.ts #resolveProgress; internal-urls/history-protocol.ts resolve" },
-	{ path: "abort", kind: "call", consumer: "async/job-control.ts cancelAgentRegistration; collab/host.ts; modes/rpc/rpc-mode.ts", args: () => [{ reason: "probe" }] },
+	{ path: "messages", kind: "get", consumer: "internal-urls/agent-protocol.ts #resolveProgress; internal-urls/history-protocol.ts resolve; modes/interactive/status-line.ts token rate" },
+	{ path: "abort", kind: "call", consumer: "async/job-control.ts cancelAgentRegistration; ui/overlays/pickers/agent-hub.tsx", args: () => [{ reason: "probe" }] },
 	{ path: "dispose", kind: "call", consumer: "async/job-control.ts; registry/agent-lifecycle.ts release, park" },
-	{ path: "sessionManager.getArtifactsDir", kind: "call", consumer: "internal-urls/registry-helpers.ts artifactsDirsFromRegistry" },
-	{ path: "sessionManager.getCwd", kind: "call", consumer: "internal-urls/forge-diff.ts; internal-urls/issue-pr-protocol.ts; internal-urls/memory-protocol.ts" },
-	{ path: "sessionManager.getSessionId", kind: "call", consumer: "internal-urls/memory-protocol.ts" },
+	{ path: "sessionManager.getArtifactsDir", kind: "call", consumer: "internal-urls/registry-helpers.ts artifactsDirsFromRegistry; modes/interactive-mode.ts link resolution" },
+	{ path: "sessionManager.getCwd", kind: "call", consumer: "internal-urls/memory-protocol.ts findCallerSession; modes/interactive-mode.ts link resolution" },
+	{ path: "sessionManager.getSessionId", kind: "call", consumer: "internal-urls/memory-protocol.ts; modes/interactive/status-line.ts; modes/controllers/session-focus-controller.ts" },
 	{ path: "sessionManager.getSessionFile", kind: "call", consumer: "modes/** session pickers" },
 	{ path: "sessionManager.getEntries", kind: "call", consumer: "modes/** transcript readers" },
-	{ path: "sessionManager.getUsageStatistics", kind: "call", consumer: "registry/agent-lifecycle.ts park; pi-tui agent-hub-projection.ts" },
-	{ path: "sessionFile", kind: "get", consumer: "internal-urls/memory-protocol.ts; agent-session.ts captureLiveDumpState" },
-	{ path: "agent.state.messages", kind: "get", consumer: "pi-tui agent-hub-projection.ts; session-focus-controller.ts" },
-	{ path: "agent.state.isStreaming", kind: "get", consumer: "session-focus-controller.ts" },
-	{ path: "agent.state.streamMessage", kind: "get", consumer: "session-focus-controller.ts; agent-session.ts captureLiveDumpState" },
-	{ path: "getSessionStats", kind: "call", consumer: "pi-tui agent-hub-projection.ts" },
-	{ path: "thinkingLevel", kind: "get", consumer: "pi-tui agent-hub-renderer.ts" },
-	{ path: "servingModel", kind: "get", consumer: "pi-tui agent-hub-renderer.ts" },
-	{ path: "model", kind: "get", consumer: "pi-tui agent-hub-renderer.ts; agent-hub-projection.ts" },
+	{ path: "sessionManager.getConversationTip", kind: "call", consumer: "modes/utils/ui-helpers.ts renderInitialMessages" },
+	{ path: "sessionManager.getUsageStatistics", kind: "call", consumer: "registry/agent-lifecycle.ts park; modes/view-model/overlays/agent-hub-projection.ts; modes/interactive/status-line.ts" },
+	{ path: "sessionFile", kind: "get", consumer: "internal-urls/memory-protocol.ts; modes/interactive/status-line.ts meter; modes/interactive-mode.ts link resolution" },
+	{ path: "agent.isPaused", kind: "get", consumer: "slash-commands/builtin-control.ts; session/session-advisors.ts" },
+	{ path: "agent.state.messages", kind: "get", consumer: "modes/view-model/overlays/agent-hub-projection.ts (absent on purpose: see SessionState)" },
+	{ path: "agent.state.pendingToolCalls", kind: "get", consumer: "session/session-dump-format.ts" },
+	{ path: "agent.state.streamMessage", kind: "get", consumer: "modes/controllers/session-focus-controller.ts" },
+	{ path: "getSessionStats", kind: "call", consumer: "modes/view-model/overlays/agent-hub-projection.ts" },
+	{ path: "thinkingLevel", kind: "get", consumer: "ui/overlays/pickers/agent-hub-model.ts; modes/interactive-mode.ts" },
+	{ path: "servingModel", kind: "get", consumer: "ui/overlays/pickers/agent-hub-model.ts" },
+	{ path: "model", kind: "get", consumer: "ui/overlays/pickers/agent-hub-model.ts; modes/view-model/overlays/agent-hub-projection.ts; modes/interactive/status-line.ts" },
 	{ path: "baseSystemPrompt", kind: "get", consumer: "task/executor.ts recordIrcRender" },
 	{ path: "getWorkPoolYieldItems", kind: "call", consumer: "task/executor.ts" },
 	{ path: "setWorkPoolYieldItems", kind: "call", consumer: "task/workpool.ts cleanup", args: () => [[]] },
-	{ path: "getHindsightSessionState", kind: "call", consumer: "internal-urls/memory-protocol.ts" },
-	{ path: "settleInFlightMessagePersistence", kind: "call", consumer: "modes/controllers/session-focus-controller.ts" },
-	{ path: "activeToolExecutionUpdates", kind: "call", consumer: "modes/controllers/session-focus-controller.ts" },
-	{ path: "prompt", kind: "call", consumer: "pi-tui agent-transcript-viewer.ts (hub chat)", args: () => ["ping", { streamingBehavior: "steer" }] },
-	{ path: "steer", kind: "call", consumer: "vibe/runtime.ts; modes/rpc/rpc-mode.ts", args: () => ["ping"] },
-	// What omp reads of the session it focuses (`ctx.viewSession` of the Agent Hub's focus): the focus controller's attach, the event controller's resets, timers and tool rendering, the transcript replay, the pending-message bar, the todo HUD and the status line (pi-tui's `StatusLineSession`).
+	{ path: "getHindsightSessionState", kind: "call", consumer: "tools/memory-*.ts; internal-urls/memory-protocol.ts" },
+	{ path: "getSessionAgents", kind: "call", consumer: "internal-urls/agent-protocol.ts resolveModelChange; task/index.ts" },
+	{ path: "getAdvisorStatusOverview", kind: "call", consumer: "modes/interactive/status-line.ts; slash-commands/builtin-control.ts" },
+	{ path: "prompt", kind: "call", consumer: "ui/overlays/panels/agent-transcript-viewer.tsx (hub chat)", args: () => ["ping", { streamingBehavior: "steer" }] },
+	{ path: "steer", kind: "call", consumer: "vibe/runtime.ts; session/irc-bridge.ts", args: () => ["ping"] },
+	// What omp reads of the session it focuses (`ctx.viewSession`, an `AgentViewSession`, of the Agent Hub's focus): the focus controller's attach, the event controller's resets, timers and tool rendering, the transcript replay, the pending-message bar, the todo HUD and the status line (`SessionStatusLine`).
 	{ path: "agent.getPendingToolResults", kind: "call", consumer: "modes/controllers/event-controller.ts resetTranscriptAnchors, restorePendingToolResults, agent_start" },
-	{ path: "state", kind: "get", consumer: "pi-tui status-line/component.ts, segments.ts, footer.ts" },
-	{ path: "state.messages", kind: "get", consumer: "pi-tui status-line/component.ts (token rate)" },
-	{ path: "agent.state.tools", kind: "get", consumer: "pi-tui status-line/component.ts, context-usage.ts" },
-	{ path: "systemPrompt", kind: "get", consumer: "pi-tui status-line/component.ts" },
-	{ path: "skills", kind: "get", consumer: "pi-tui status-line/component.ts" },
-	{ path: "modelRegistry", kind: "get", consumer: "pi-tui status-line/footer.ts" },
-	{ path: "modelRegistry.isUsingOAuth", kind: "call", consumer: "pi-tui status-line/footer.ts", args: () => [{ id: "m", provider: "p" }] },
+	{ path: "state", kind: "get", consumer: "modes/interactive/status-line.ts" },
+	{ path: "agent.state.tools", kind: "get", consumer: "modes/view-model/status-line/host.ts StatusLineSession" },
+	{ path: "systemPrompt", kind: "get", consumer: "modes/view-model/status-line/host.ts StatusLineSession" },
+	{ path: "skills", kind: "get", consumer: "modes/interactive-mode.ts link resolution" },
+	{ path: "modelRegistry", kind: "get", consumer: "modes/interactive/status-line.ts" },
+	{ path: "modelRegistry.isUsingSubscription", kind: "call", consumer: "modes/interactive/status-line.ts", args: () => [{ id: "m", provider: "p" }] },
+	{ path: "ttsrManager", kind: "get", consumer: "modes/interactive-mode.ts link resolution; modes/controllers/omfg-controller.ts" },
 	{ path: "isRetrying", kind: "get", consumer: "modes/controllers/event-controller.ts resetTranscriptAnchors; input-controller.ts" },
 	{ path: "retryAttempt", kind: "get", consumer: "modes/controllers/event-controller.ts message_end; modes/utils/ui-helpers.ts" },
 	{ path: "isTtsrAbortPending", kind: "get", consumer: "modes/controllers/event-controller.ts message_end" },
-	{ path: "isCompacting", kind: "get", consumer: "modes/controllers/event-controller.ts idle compaction and recap; input-controller.ts" },
-	{ path: "isGeneratingHandoff", kind: "get", consumer: "modes/controllers/input-controller.ts" },
-	{ path: "hasAbortedToolCallTail", kind: "get", consumer: "modes/interactive-mode.ts syncRetryHintRow" },
-	{ path: "isAutoThinking", kind: "get", consumer: "pi-tui status-line/component.ts, segments.ts, footer.ts" },
-	{ path: "compactionSpeculation", kind: "get", consumer: "pi-tui status-line/component.ts" },
-	{ path: "contextUsageRevision", kind: "get", consumer: "pi-tui status-line/component.ts" },
-	{ path: "promptCacheEntry", kind: "get", consumer: "modes/controllers/event-controller.ts idle compaction" },
-	{ path: "extensionRunner", kind: "get", consumer: "modes/utils/ui-helpers.ts addMessageToChat" },
-	{ path: "tokenRate", kind: "get", consumer: "modes/interactive-mode.ts tokenRate" },
-	{ path: "tokenRate.rate", kind: "call", consumer: "modes/interactive-mode.ts working-row token rate" },
+	{ path: "isCompacting", kind: "get", consumer: "modes/controllers/input-controller.ts" },
+	{ path: "hasAbortedToolCallTail", kind: "get", consumer: "modes/interactive-mode.ts working row retry hint" },
+	{ path: "hasInterruptibleInput", kind: "get", consumer: "modes/controllers/input-controller.ts" },
+	{ path: "isAutoThinking", kind: "get", consumer: "modes/interactive/status-line.ts" },
+	{ path: "compactionSpeculation", kind: "get", consumer: "modes/interactive/status-line.ts" },
+	{ path: "contextUsageRevision", kind: "get", consumer: "modes/view-model/status-line/host.ts StatusLineSession" },
+	{ path: "extensionRunner", kind: "get", consumer: "modes/utils/ui-helpers.ts; modes/interactive/transcript.tsx; modes/controllers/event-controller.ts" },
+	{ path: "tokenRate", kind: "get", consumer: "modes/interactive/status-line.ts composerRate" },
+	{ path: "tokenRate.rate", kind: "call", consumer: "modes/interactive/status-line.ts composerRate" },
 	{ path: "getToolByName", kind: "call", consumer: "modes/controllers/event-controller.ts; modes/utils/ui-helpers.ts", args: () => ["read"] },
-	{ path: "hasBuiltInTool", kind: "call", consumer: "modes/controllers/event-controller.ts; modes/utils/ui-helpers.ts", args: () => ["read"] },
-	{ path: "getTodoPhases", kind: "call", consumer: "modes/interactive-mode.ts reloadTodos; event-controller.ts" },
-	{ path: "getContextUsage", kind: "call", consumer: "modes/controllers/event-controller.ts idle compaction; pi-tui status-line/footer.ts, component.ts" },
-	{ path: "runIdleCompaction", kind: "call", consumer: "modes/controllers/event-controller.ts idle compaction timer" },
-	{ path: "runEphemeralTurn", kind: "call", consumer: "modes/controllers/event-controller.ts idle recap", args: () => [{ promptText: "recap", signal: new AbortController().signal }] },
-	{ path: "getGoalModeState", kind: "call", consumer: "modes/controllers/event-controller.ts; pi-tui status-line/segments.ts" },
-	{ path: "getAsyncJobSnapshot", kind: "call", consumer: "modes/utils/ui-helpers.ts replay; pi-tui status-line/component.ts" },
-	{ path: "getAsyncJobTree", kind: "call", consumer: "modes/interactive-mode.ts jobs sheet; command-controller.ts /jobs" },
-	{ path: "getRunningJobWidgets", kind: "call", consumer: "pi-tui status-line/component.ts" },
-	{ path: "getQueuedMessages", kind: "call", consumer: "modes/utils/ui-helpers.ts updatePendingMessagesDisplay" },
+	{ path: "hasBuiltInTool", kind: "call", consumer: "modes/interactive/transcript.tsx; modes/controllers/event-controller.ts", args: () => ["read"] },
+	{ path: "getTodoPhases", kind: "call", consumer: "modes/controllers/event-controller.ts; modes/interactive-mode.ts reloadTodos" },
+	{ path: "getContextUsage", kind: "call", consumer: "modes/interactive/status-line.ts; modes/controllers/selector-controller.ts" },
+	{ path: "runEphemeralTurn", kind: "call", consumer: "modes/controllers/btw-controller.ts; session/btw-turn.ts", args: () => [{ promptText: "recap", signal: new AbortController().signal }] },
+	{ path: "ephemeralMaxTokensPreservesRequest", kind: "call", consumer: "modes/controllers/btw-controller.ts" },
+	{ path: "enableIdleMaintenance", kind: "call", consumer: "modes/interactive-mode.ts syncIdleMaintenanceView", args: () => [{ isBlocked: () => true, scheduledTurn: () => false, onRecap: () => {} }] },
+	{ path: "refreshIdleMaintenance", kind: "call", consumer: "modes/interactive-mode.ts syncIdleMaintenanceView" },
+	{ path: "getGoalModeState", kind: "call", consumer: "modes/interactive/status-line.ts" },
+	{ path: "getPrewalkState", kind: "call", consumer: "modes/interactive/status-line.ts" },
+	{ path: "getAdvisorCost", kind: "call", consumer: "modes/interactive/status-line.ts" },
+	{ path: "isAdvisorUsingSubscription", kind: "call", consumer: "modes/interactive/status-line.ts" },
+	{ path: "getAnthropicSlowModeLabel", kind: "call", consumer: "modes/interactive/status-line.ts" },
+	{ path: "getAsyncJobSnapshot", kind: "call", consumer: "modes/utils/ui-helpers.ts replay; modes/interactive/status-line.ts" },
+	{ path: "getAsyncJobTree", kind: "call", consumer: "modes/controllers/command-controller.ts /jobs" },
+	{ path: "getRunningJobWidgets", kind: "call", consumer: "modes/interactive-mode.ts; modes/interactive/status-line.ts" },
+	{ path: "requestJobCaptions", kind: "call", consumer: "modes/controllers/command-controller.ts /jobs" },
+	{ path: "getQueuedMessages", kind: "call", consumer: "modes/utils/ui-helpers.ts updatePendingMessagesDisplay; input-controller.ts" },
 	{ path: "popLastQueuedMessage", kind: "call", consumer: "modes/controllers/input-controller.ts" },
+	{ path: "activeToolExecutionUpdates", kind: "call", consumer: "modes/controllers/session-focus-controller.ts; modes/utils/ui-helpers.ts" },
+	{ path: "settleInFlightMessagePersistence", kind: "call", consumer: "modes/controllers/session-focus-controller.ts" },
 	{ path: "buildTranscriptSessionContext", kind: "call", consumer: "modes/utils/ui-helpers.ts renderInitialMessages; modes/interactive-mode.ts", args: () => [{ keepInFlightToolCalls: true }] },
-	{ path: "autoResolvedThinkingLevel", kind: "call", consumer: "pi-tui status-line/segments.ts, footer.ts" },
-	{ path: "isFastModeActive", kind: "call", consumer: "pi-tui status-line/component.ts, segments.ts" },
-	{ path: "configuredThinkingLevel", kind: "call", consumer: "modes/slash-commands/builtin-modes.ts, builtin-completions.ts; selector-controller.ts" },
-	{ path: "getAvailableEffortSelectors", kind: "call", consumer: "modes/slash-commands/builtin-completions.ts" },
+	{ path: "autoResolvedThinkingLevel", kind: "call", consumer: "modes/interactive/status-line.ts" },
+	{ path: "isFastModeActive", kind: "call", consumer: "modes/interactive/status-line.ts" },
+	{ path: "effectiveServiceTier", kind: "call", consumer: "modes/interactive/status-line.ts", args: () => [{ id: "m", provider: "p" }] },
+	{ path: "configuredThinkingLevel", kind: "call", consumer: "slash-commands/builtin-modes.ts; modes/controllers/selector-controller.ts" },
+	{ path: "getAvailableEffortSelectors", kind: "call", consumer: "slash-commands/builtin-completions.ts" },
 	{ path: "cycleThinkingLevel", kind: "call", consumer: "modes/controllers/input-controller.ts" },
 	{ path: "cycleRoleModels", kind: "call", consumer: "modes/controllers/input-controller.ts", args: () => [["default"], "forward"] },
-	{ path: "retry", kind: "call", consumer: "modes/controllers/input-controller.ts" },
+	{ path: "retry", kind: "call", consumer: "modes/controllers/input-controller.ts; slash-commands/builtin-lifecycle.ts" },
 	{ path: "abortCompaction", kind: "call", consumer: "modes/controllers/input-controller.ts" },
-	{ path: "abortHandoff", kind: "call", consumer: "modes/controllers/input-controller.ts" },
 	{ path: "abortRetry", kind: "call", consumer: "modes/controllers/input-controller.ts" },
-	{ path: "sessionManager.getSessionName", kind: "call", consumer: "pi-tui status-line/component.ts, segments.ts" },
+	{ path: "sessionManager.getSessionName", kind: "call", consumer: "modes/interactive/status-line.ts" },
 	{ path: "sessionManager.getBranch", kind: "call", consumer: "modes/interactive-mode.ts todo HUD (reloadTodos)" },
 	{ path: "sessionManager.appendCustomEntry", kind: "call", consumer: "modes/interactive-mode.ts todo HUD", args: () => ["probe", {}] },
 	{ path: "sessionManager.flush", kind: "call", consumer: "modes/interactive-mode.ts todo HUD" },
@@ -355,9 +371,13 @@ export class CloudSession {
 	#streaming = false;
 	#startedAt: number | undefined;
 
+	/** Names the session to omp's cross-thread code, which tells a local `AgentSession` from any other handle by this token (`${home thread}:${id}`): this one is nobody's home thread, so it is never taken for a local session whose `settings` it would read. */
+	readonly instanceKey: string;
+
 	constructor(host: SessionHost, now: () => number) {
 		this.#host = host;
 		this.#now = now;
+		this.instanceKey = `omp-cloud:${host.thread}`;
 	}
 
 	get isStreaming(): boolean {
@@ -372,7 +392,7 @@ export class CloudSession {
 	setActive(active: boolean): void {
 		if (active === this.#streaming) return;
 		this.#streaming = active;
-		if (active) this.#startedAt = this.#now();
+		this.#startedAt = active ? this.#now() : undefined;
 		for (const listener of [...this.#runStateListeners]) this.#safely(() => listener(active ? "running" : "idle"));
 		this.#emit({ type: active ? "agent_start" : "agent_end", ...(active ? {} : { messages: [] }) });
 	}
@@ -403,9 +423,21 @@ export class CloudSession {
 		while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
 	}
 
-	/** Only a session's own inbox has messages to drain; a cloud agent's mail is in the cloud. */
-	drainPendingIrcInboxMessages(_agentId: string, _opts?: { from?: string; limit?: number }): IrcMessage[] {
-		return [];
+	/** A cloud agent's queued turn is a running turn (`isStreaming`), never a message waiting beside one: nothing wakes it that `isStreaming` does not already say. */
+	get ircWakesPending(): boolean {
+		return false;
+	}
+
+	get hasPendingWake(): boolean {
+		return this.#streaming;
+	}
+
+	hasQueuedIrcFrom(_from: string): boolean {
+		return false;
+	}
+
+	hasIrcInterrupts(): boolean {
+		return false;
 	}
 
 	emitIrcRelayObservation(_record: unknown): void {}
@@ -432,6 +464,8 @@ export class CloudSession {
 		getSessionId: (): string => this.#host.thread,
 		getSessionFile: (): undefined => undefined,
 		getEntries: (): unknown[] => [],
+		/** The newest entry that moves the conversation: omp re-shows an idle recap at it, and a cloud agent has none. */
+		getConversationTip: (): undefined => undefined,
 		/** The thread's name: omp tints the status line of a focused view with it. */
 		getSessionName: (): string | undefined => this.#host.detail().name || undefined,
 		getBranch: (): unknown[] => [],
@@ -452,6 +486,7 @@ export class CloudSession {
 	readonly state = new SessionState(this);
 
 	readonly agent = {
+		isPaused: false,
 		state: this.state,
 		getPendingToolResults: (): unknown[] => [],
 	};
@@ -527,7 +562,7 @@ export class CloudSession {
 		return false;
 	}
 
-	get isGeneratingHandoff(): boolean {
+	get hasInterruptibleInput(): boolean {
 		return false;
 	}
 
@@ -547,7 +582,7 @@ export class CloudSession {
 		return 0;
 	}
 
-	get promptCacheEntry(): undefined {
+	get ttsrManager(): undefined {
 		return undefined;
 	}
 
@@ -563,7 +598,7 @@ export class CloudSession {
 		return NONE;
 	}
 
-	readonly modelRegistry = { isUsingOAuth: (_model: unknown): boolean => false };
+	readonly modelRegistry = { isUsingSubscription: (_model: unknown): boolean => false };
 
 	/** The working row's generation rate: a cloud agent reports none. */
 	readonly tokenRate = { rate: (): null => null };
@@ -587,12 +622,13 @@ export class CloudSession {
 		return { tokens: context.tokens, contextWindow: context.window, percent: context.window > 0 ? (context.tokens / context.window) * 100 : null };
 	}
 
-	/** The cloud agent's own omp compacts its context; the local timer has nothing to run. */
-	async runIdleCompaction(): Promise<void> {}
-
-	/** The idle recap's side request would bill a model here for nothing: no reply, no recap. */
+	/** The idle recap's and `/btw`'s side request would bill a model here for nothing: no reply. */
 	async runEphemeralTurn(_args: unknown): Promise<{ replyText: string }> {
 		return { replyText: "" };
+	}
+
+	ephemeralMaxTokensPreservesRequest(): boolean {
+		return false;
 	}
 
 	getGoalModeState(): undefined {
@@ -632,6 +668,34 @@ export class CloudSession {
 		return false;
 	}
 
+	effectiveServiceTier(_model: unknown): undefined {
+		return undefined;
+	}
+
+	getAnthropicSlowModeLabel(): undefined {
+		return undefined;
+	}
+
+	getPrewalkState(): undefined {
+		return undefined;
+	}
+
+	getAdvisorCost(): number {
+		return 0;
+	}
+
+	isAdvisorUsingSubscription(): boolean {
+		return false;
+	}
+
+	getAdvisorStatusOverview(): { configured: false; advisors: never[] } {
+		return { configured: false, advisors: [] };
+	}
+
+	getSessionAgents(): never[] {
+		return [];
+	}
+
 	configuredThinkingLevel(): string | undefined {
 		return this.thinkingLevel;
 	}
@@ -655,13 +719,19 @@ export class CloudSession {
 
 	abortCompaction(): void {}
 
-	abortHandoff(): void {}
-
 	abortRetry(): void {}
 
+	/** Idle maintenance (compaction, the recap turn) would run a local model over a cloud agent's transcript: nothing is enabled and nothing scheduled. */
+	enableIdleMaintenance(_options?: unknown): void {}
+
+	refreshIdleMaintenance(): void {}
+
+	requestJobCaptions(): void {}
+
 	/** The hub's chat box: a message typed to the agent is a message to the cloud agent. */
-	async prompt(text: string, _opts?: unknown): Promise<void> {
+	async prompt(text: string, _opts?: unknown): Promise<boolean> {
 		await this.#host.deliver({ id: `hub-${this.#now()}`, from: MAIN_AGENT_ID, to: this.#host.id, body: text, ts: this.#now() });
+		return true;
 	}
 
 	async steer(text: string, _images?: unknown, _opts?: unknown): Promise<void> {

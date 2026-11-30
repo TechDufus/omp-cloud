@@ -14,7 +14,7 @@ import { CloudError, cloudErrorText } from "./errors";
 import { asCloudError, type LaunchFailure, type LaunchProgress, type LaunchTask, type LaunchedThread, type TaskPolicy, type Workspace } from "./launch";
 import type { PullApply } from "./pull";
 import * as ops from "./tool-ops";
-import { describeCall, describeResult } from "./tool-view";
+import { renderCall, renderResult } from "./tool-view";
 import type { FollowState, PullResult } from "./verbs";
 import type { WaitOptions, WaitResult } from "./wait";
 import type { DeviceAccess, Host, IrcReceiptKind, ServiceInfo, ServiceLimits, Spend, ThreadDetail, ThreadOrigin, ThreadPhase, TurnPart, Whoami } from "./types";
@@ -547,7 +547,7 @@ export function registerCloudTool(pi: ExtensionAPI, cloud: ToolCloud): void {
 			if (!isToolParams(params)) throw new Error(`cloud: op must be one of ${TOOL_OPS.join(", ")}`);
 			return runTool({ cloud, ctx, toolCallId, signal, onUpdate: text => onUpdate?.({ content: [{ type: "text", text }], details: { op: params.op } }) }, params);
 		},
-		describeCall: (args, options) => describeCall(args, options),
-		describeResult: (result, options) => describeResult(result, options),
+		renderCall,
+		renderResult,
 	});
 }

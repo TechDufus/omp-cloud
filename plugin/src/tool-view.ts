@@ -1,25 +1,26 @@
 /**
- * The `cloud` tool as native (TSP) views: `describeCall` while the call runs, `describeResult` once it has a result.
- * A `wait` or `status` result is omp's own `wait` card (its head, its tone, a frame of job tiles from
- * `describeJobTiles`), a `list` is the list card's tiles, and every other op a head over a `kv` or `md` body. Everything
- * is drawn from the result's typed `details` and its text; the text the model sees is untouched.
+ * The `cloud` tool as pi-tui nodes: `renderCall` while the call runs, `renderResult` once it has a result. A `wait` or
+ * `status` result is omp's own `wait` card (its head, its tone, a frame of job tiles), a `list` is the list card's tiles, and
+ * every other op a head over a `kv` or `md` body. Everything is drawn from the result's typed `details` and its text; the text
+ * the model sees is untouched. A Tern terminal draws the nodes natively and a plain terminal paints them, so the head is the
+ * node's own first row (a bare `card`): omp frames the tool and adds its own title and arguments above.
  */
 
-import type { NativeChild, NativeNode } from "@oh-my-pi/pi-tui";
-import * as kit from "@oh-my-pi/pi-tui/native/describe";
-import { plainText } from "@oh-my-pi/pi-tui/native/spans";
-import type { TspSpan } from "@oh-my-pi/pi-tui/native/node";
-import { describeJobTiles, type JobTile } from "@oh-my-pi/pi-tui/tools/job-widget";
-import { errorText, errorView, toolHead } from "@oh-my-pi/pi-tui/tools/native-view";
-import type { NativeToolView, RenderResultOptions } from "@oh-my-pi/pi-tui/tools/renderer";
+import type { ToolRenderResultOptions } from "@oh-my-pi/pi-coding-agent";
+import { stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import type { TspTone } from "@oh-my-pi/pi-wire";
 import { nativeAsk, nativeTile } from "./cards";
 import { cloudJobTile, type CloudJobThread } from "./cloud-job";
 import { isRecord } from "./guards";
 import { clip, formatCost, plural } from "./format";
+import { type JobTile, jobTilesNode } from "./job-tiles";
 import type { OpDetails, ThreadFailure, ToolDetails } from "./tool";
 import type { StatusDetail, WaitDetail } from "./tool-ops";
+import * as kit from "./ui";
+import type { TspSpan, UiNode } from "./ui";
 
-/** Tiles a native wait card shows before it counts the rest (omp's own limit). */
+/** Tiles a wait card shows before it counts the rest (omp's own limit). */
 const TILES_SHOWN = 9;
 
 /** The part of the host's result a view reads. */
@@ -27,6 +28,18 @@ export interface ViewResult {
 	content: { type: string; text?: string }[];
 	details?: unknown;
 	isError?: boolean;
+}
+
+/** What a tool card shows: a head of styled spans, a tone and a body. */
+interface View {
+	head: TspSpan[];
+	tone?: TspTone;
+	body: UiNode[];
+}
+
+/** Untrusted text as a row shows it: escapes and control characters dropped, tabs expanded. */
+function cleanText(message: string): string {
+	return replaceTabs(stripControl(message));
 }
 
 /** The text blocks of a result, joined. */
@@ -52,16 +65,42 @@ function fencedText(text: string): string {
 	return open >= 0 && close > open ? lines.slice(open + 1, close).join("\n") : lines.slice(1).join("\n");
 }
 
-function note(message: string, token = "muted"): NativeNode {
-	return kit.text([kit.span(plainText(message), token)], { wrap: "word" });
+function note(message: string, token = "muted"): UiNode {
+	return kit.text([kit.span(cleanText(message), token)], { wrap: "word" });
 }
 
-function failureNodes(failures: readonly ThreadFailure[]): NativeNode[] {
+/** A failure message: wrapped error text, or a JSON `code` block when the message is structured. */
+function errorText(message: string): UiNode {
+	const body = cleanText(message).trim();
+	return body.includes("\n") && /^[{[]/.test(body) ? kit.code(body, { lang: "json", tone: "error", role: "omp.tool.error" }) : kit.text([kit.span(body, "error")], { wrap: "word", role: "omp.tool.error" });
+}
+
+function failureNodes(failures: readonly ThreadFailure[]): UiNode[] {
 	return failures.map(f => errorText(`${f.thread}: ${f.error.code}: ${f.error.message}`));
+}
+
+/** The bold `toolTitle` title, then the details as muted text; empty details are skipped. */
+function toolHead(title: string, ...details: readonly (string | undefined)[]): TspSpan[] {
+	const spans: TspSpan[] = [kit.span(title, "toolTitle strong")];
+	for (const detail of details) {
+		const value = detail === undefined ? "" : cleanText(detail);
+		if (value !== "") spans.push(kit.span(" "), kit.span(value, "muted"));
+	}
+	return spans;
 }
 
 function head(op: string, ...details: readonly (string | undefined)[]): TspSpan[] {
 	return toolHead(`Cloud ${op}`, ...details);
+}
+
+/** An error view: error tone, the head and the message (`<title> failed` when there is none). */
+function errorView(title: string, message: string): View {
+	return { head: toolHead(title), tone: "error", body: [errorText(cleanText(message).trim() || `${title} failed`)] };
+}
+
+/** The view as one node: a bare card, which is its head row over its body. */
+function viewNode(view: View): UiNode {
+	return kit.card({ head: view.head, tone: view.tone, variant: "bare" }, view.body);
 }
 
 // ---------------------------------------------------------------------------
@@ -69,10 +108,8 @@ function head(op: string, ...details: readonly (string | undefined)[]): TspSpan[
 // ---------------------------------------------------------------------------
 
 /** The call as it runs: the op, what it targets and what it says. */
-export function describeCall(args: unknown, options: Pick<RenderResultOptions, "isPartial">): NativeToolView | undefined {
-	// Once the call has its final result the result view replaces this one (the host merges both, and this head would win).
-	if (!options.isPartial) return undefined;
-	if (!isRecord(args) || typeof args.op !== "string") return { head: toolHead("Cloud") };
+function callView(args: unknown): View {
+	if (!isRecord(args) || typeof args.op !== "string") return { head: toolHead("Cloud"), body: [] };
 	const p: Record<string, unknown> = args;
 	const tasks = Array.isArray(p.tasks) ? p.tasks : [];
 	const refs = typeof p.thread === "string" ? clip(p.thread, 80) : Array.isArray(p.thread) ? clip(p.thread.filter((x): x is string => typeof x === "string").join(", "), 80) : "";
@@ -88,8 +125,13 @@ export function describeCall(args: unknown, options: Pick<RenderResultOptions, "
 			return { head: head(op, refs), body: message === "" ? [] : [note(clip(message, 300))] };
 		}
 		default:
-			return { head: head(op, refs === "" ? undefined : refs) };
+			return { head: head(op, refs === "" ? undefined : refs), body: [] };
 	}
+}
+
+/** The call while it runs; undefined once it has its result, whose view replaces this one. */
+export function renderCall(args: unknown, options: Pick<ToolRenderResultOptions, "isPartial">): UiNode | undefined {
+	return options.isPartial ? viewNode(callView(args)) : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -107,9 +149,9 @@ const ORDER: Record<JobTile["status"], number> = { running: 0, failed: 1, cancel
  * omp's wait card: `waiting on N of M jobs` (`M jobs settled` once none runs) with the done, failed and cancelled counts,
  * then one frame of tiles, the rest counted. `extra` goes under the tiles; a thread the call could not show is a failure.
  */
-function jobsView(op: string, tiles: readonly JobTile[], failures: readonly ThreadFailure[], extra: readonly NativeNode[], text: string): NativeToolView {
+function jobsView(op: string, tiles: readonly JobTile[], failures: readonly ThreadFailure[], extra: readonly UiNode[], text: string): View {
 	if (tiles.length === 0 && failures.length === 0) {
-		return { head: toolHead(`Cloud ${op}`), tone: "warning", body: [kit.text([kit.span(plainText(restOf(text) || summaryOf(text) || "No threads to show"), "dim")])] };
+		return { head: toolHead(`Cloud ${op}`), tone: "warning", body: [kit.text([kit.span(cleanText(restOf(text) || summaryOf(text) || "No threads to show"), "dim")])] };
 	}
 	const counts = { completed: 0, failed: 0, cancelled: 0, running: 0 };
 	for (const tile of tiles) counts[tile.status]++;
@@ -127,35 +169,29 @@ function jobsView(op: string, tiles: readonly JobTile[], failures: readonly Thre
 	if (counts.failed > 0) spans.push(kit.span(` ${counts.failed} failed`, "error"));
 	if (counts.cancelled > 0) spans.push(kit.span(` ${counts.cancelled} cancelled`, "warning"));
 	const sorted = [...tiles].sort((a, b) => ORDER[a.status] - ORDER[b.status] || (b.durationMs ?? 0) - (a.durationMs ?? 0));
-	const body: NativeNode[] = [];
-	if (sorted.length > 0) body.push(kit.keyed(describeJobTiles(sorted.slice(0, TILES_SHOWN)), "tiles"));
+	const body: UiNode[] = [];
+	if (sorted.length > 0) body.push(jobTilesNode(sorted.slice(0, TILES_SHOWN), "tiles"));
 	if (sorted.length > TILES_SHOWN) {
 		const rest = sorted.length - TILES_SHOWN;
 		body.push(kit.text([kit.span(`+${rest} more ${rest === 1 ? "thread" : "threads"} · /cloud`, "dim")], { role: "omp.wait.more" }));
 	}
 	body.push(...extra, ...failureNodes(failures));
-	return {
-		head: spans,
-		tone: counts.failed > 0 || failures.length > 0 ? "warning" : counts.running > 0 ? "info" : "success",
-		// The tiles are what the view shows: clamping the body by lines would cut them.
-		preview: "children",
-		body,
-	};
+	return { head: spans, tone: counts.failed > 0 || failures.length > 0 ? "warning" : counts.running > 0 ? "info" : "success", body };
 }
 
-function waitView(d: Extract<OpDetails, { op: "wait" }>, text: string): NativeToolView {
+function waitView(d: Extract<OpDetails, { op: "wait" }>, text: string): View {
 	const shown = d.outcomes.flatMap(o => (o.view ? [frozenTile(o.view, d.at)] : []));
 	const gone = d.outcomes.filter((o: WaitDetail) => o.view === null).map(o => note(`${o.thread}: ${o.outcome === "deleted" ? "deleted, the thread is gone" : o.outcome === "stale" ? "this session lost contact with the cloud" : o.outcome}`, "warning"));
 	return jobsView("wait", shown, d.failures, gone, text);
 }
 
 /** One status thread's facts under its tile: model, following, job, result. */
-function statusNote(t: StatusDetail): NativeNode {
+function statusNote(t: StatusDetail): UiNode {
 	const parts = [t.id, t.model || "service default model", `following ${t.following}`, ...(t.job ? [`job ${t.job}`] : []), ...(t.result ? [`${t.result.branch}${t.result.pushed ? " pushed" : ""}`] : [])];
 	return kit.text([kit.span(parts.join(" · "), "muted")], { wrap: "word", role: "omp.tool.stats" });
 }
 
-function statusView(d: Extract<OpDetails, { op: "status" }>, text: string): NativeToolView {
+function statusView(d: Extract<OpDetails, { op: "status" }>, text: string): View {
 	return jobsView(
 		"status",
 		d.threads.map(t => frozenTile(t.view, d.at)),
@@ -169,14 +205,14 @@ function statusView(d: Extract<OpDetails, { op: "status" }>, text: string): Nati
 // list
 // ---------------------------------------------------------------------------
 
-function listView(d: Extract<OpDetails, { op: "list" }>): NativeToolView {
+function listView(d: Extract<OpDetails, { op: "list" }>): View {
 	const groups = new Map<string, typeof d.threads>();
 	for (const t of d.threads) groups.set(t.repo, [...(groups.get(t.repo) ?? []), t]);
 	const sections = [...groups].map(([repo, threads]) =>
 		kit.node(
 			"section",
 			{ head: [kit.span(repo, "strong"), kit.span(` · ${plural(threads.length, "thread")}`, "dim")], collapsible: true },
-			[kit.row(threads.map(t => nativeTile(kit, t.card, repo, d.at, false)), { role: "omp.job.tiles", gap: "none", wrap: true }), ...threads.filter(t => t.card.question !== "" || t.card.phase === "waiting").map(t => nativeAsk(kit, t.card))],
+			[kit.row(threads.map(t => nativeTile(t.card, repo, d.at, false)), { role: "omp.job.tiles", gap: "none", wrap: true }), ...threads.filter(t => t.card.question !== "" || t.card.phase === "waiting").map(t => nativeAsk(t.card))],
 			kit.stableKey(repo),
 		),
 	);
@@ -184,7 +220,6 @@ function listView(d: Extract<OpDetails, { op: "list" }>): NativeToolView {
 	return {
 		head: head("list", `${d.threads.length} of ${d.total} threads`),
 		tone: "info",
-		preview: "children",
 		body: d.threads.length === 0 ? [note("no threads")] : [...sections, ...more],
 	};
 }
@@ -193,7 +228,7 @@ function listView(d: Extract<OpDetails, { op: "list" }>): NativeToolView {
 // The rest
 // ---------------------------------------------------------------------------
 
-function factsOf(pairs: readonly (readonly [string, string])[]): NativeNode[] {
+function factsOf(pairs: readonly (readonly [string, string])[]): UiNode[] {
 	const facts = kit.kv(pairs);
 	return facts ? [facts] : [];
 }
@@ -206,7 +241,7 @@ function yesNo(v: boolean): string {
 	return v ? "yes" : "no";
 }
 
-function infoView(d: Extract<OpDetails, { op: "info" }>): NativeToolView {
+function infoView(d: Extract<OpDetails, { op: "info" }>): View {
 	const l = d.limits;
 	const spend = d.spend === null ? "not reported" : `${money(d.spend.todayUSD)} today${d.spend.dayCapUSD > 0 ? ` of ${money(d.spend.dayCapUSD)}` : ""}`;
 	return {
@@ -231,10 +266,10 @@ function infoView(d: Extract<OpDetails, { op: "info" }>): NativeToolView {
 	};
 }
 
-function delegateView(d: Extract<OpDetails, { op: "delegate" }>): NativeToolView {
+function delegateView(d: Extract<OpDetails, { op: "delegate" }>): View {
 	const failed = d.outcomes.filter(o => !o.ok).length;
 	const started = d.outcomes.length - failed;
-	const bodies: NativeChild[][] = d.outcomes.map(o =>
+	const bodies: UiNode[][] = d.outcomes.map(o =>
 		o.ok
 			? factsOf([
 					["thread", o.thread],
@@ -250,14 +285,14 @@ function delegateView(d: Extract<OpDetails, { op: "delegate" }>): NativeToolView
 				])
 			: [errorText(`${o.error.code}: ${o.error.message}`)],
 	);
-	const body: NativeChild[] =
+	const body: UiNode[] =
 		d.outcomes.length === 1
 			? (bodies[0] ?? [])
 			: d.outcomes.map((o, i) => kit.node("section", { head: [kit.span(`Task ${i + 1}`, "strong"), kit.span(o.ok ? " started" : " failed", o.ok ? "success" : "error")] }, bodies[i], `task-${i}`));
 	return { head: head("delegate", `${started} started${failed > 0 ? `, ${failed} failed` : ""}`), tone: failed === 0 ? "success" : started === 0 ? "error" : "warning", body };
 }
 
-function sendView(d: Extract<OpDetails, { op: "send" }>): NativeToolView {
+function sendView(d: Extract<OpDetails, { op: "send" }>): View {
 	return {
 		head: head("send", `${d.thread} ${d.turn === null ? (d.receipt ?? "sent") : `turn ${d.turn}`}`),
 		tone: "success",
@@ -275,7 +310,7 @@ function sendView(d: Extract<OpDetails, { op: "send" }>): NativeToolView {
 	};
 }
 
-function answerView(d: Extract<OpDetails, { op: "answer" }>): NativeToolView {
+function answerView(d: Extract<OpDetails, { op: "answer" }>): View {
 	return {
 		head: head("answer", `${d.thread} question ${d.turn}:${d.question}`),
 		tone: "success",
@@ -289,12 +324,12 @@ function answerView(d: Extract<OpDetails, { op: "answer" }>): NativeToolView {
 	};
 }
 
-function stopView(d: Extract<OpDetails, { op: "stop" }>): NativeToolView {
+function stopView(d: Extract<OpDetails, { op: "stop" }>): View {
 	const items = d.outcomes.map(o => [o.thread, `${o.stoppedRunning ? "stopped the running turn" : "no turn was running"}${o.cancelled > 0 ? ` · cancelled ${plural(o.cancelled, "queued turn")}` : ""}`] as const);
 	return { head: head("stop", plural(d.outcomes.length, "thread")), tone: d.failures.length > 0 ? "warning" : "success", body: [...factsOf(items), ...failureNodes(d.failures)] };
 }
 
-function pullView(d: Extract<OpDetails, { op: "pull" }>): NativeToolView {
+function pullView(d: Extract<OpDetails, { op: "pull" }>): View {
 	return {
 		head: head("pull", `${d.thread} ${d.mode}`),
 		tone: "success",
@@ -311,11 +346,11 @@ function pullView(d: Extract<OpDetails, { op: "pull" }>): NativeToolView {
 	};
 }
 
-function deleteView(d: Extract<OpDetails, { op: "delete" }>): NativeToolView {
+function deleteView(d: Extract<OpDetails, { op: "delete" }>): View {
 	return { head: head("delete", plural(d.deleted.length, "thread")), tone: d.failures.length > 0 ? "warning" : "success", body: [...(d.deleted.length > 0 ? [note(`deleted ${d.deleted.join(", ")}`)] : []), ...failureNodes(d.failures)] };
 }
 
-function readView(d: Extract<OpDetails, { op: "read" }>, text: string): NativeToolView {
+function readView(d: Extract<OpDetails, { op: "read" }>, text: string): View {
 	const body = fencedText(text);
 	return {
 		head: head("read", `${d.thread} turn ${d.turn} ${d.part}`, `${d.offset}-${d.end} of ${d.total}`),
@@ -324,11 +359,11 @@ function readView(d: Extract<OpDetails, { op: "read" }>, text: string): NativeTo
 	};
 }
 
-function eventsView(d: Extract<OpDetails, { op: "events" }>, text: string): NativeToolView {
+function eventsView(d: Extract<OpDetails, { op: "events" }>, text: string): View {
 	return { head: head("events", d.thread, plural(d.count, "event")), tone: "info", body: d.count === 0 ? [note("no events")] : [kit.code(fencedText(text))] };
 }
 
-function diffView(d: Extract<OpDetails, { op: "diff" }>, text: string): NativeToolView {
+function diffView(d: Extract<OpDetails, { op: "diff" }>, text: string): View {
 	const range = `${d.base.slice(0, 8)}..${d.head.slice(0, 8)}`;
 	const body = fencedText(text);
 	if (d.stat) {
@@ -337,11 +372,11 @@ function diffView(d: Extract<OpDetails, { op: "diff" }>, text: string): NativeTo
 	return {
 		head: head("diff", d.thread, range),
 		tone: "info",
-		body: [kit.diff(body), ...(d.truncated === null ? [] : [note(`cut: the diff is ${d.truncated} bytes`, "warning")])],
+		body: [kit.node("diff", { text: body }), ...(d.truncated === null ? [] : [note(`cut: the diff is ${d.truncated} bytes`, "warning")])],
 	};
 }
 
-function filesView(d: Extract<OpDetails, { op: "files" }>, text: string): NativeToolView {
+function filesView(d: Extract<OpDetails, { op: "files" }>, text: string): View {
 	const where = `${d.ref} ${d.commit.slice(0, 8)}`;
 	if (d.kind === "tree") return { head: head("files", d.thread, `${d.path === "" ? "/" : d.path} · ${plural(d.entries ?? 0, "entry", "entries")}`), tone: "info", body: [kit.code(fencedText(text))] };
 	const binary = text.includes("binary file: its text is not shown");
@@ -349,14 +384,12 @@ function filesView(d: Extract<OpDetails, { op: "files" }>, text: string): Native
 }
 
 /** Any result whose details are absent, old or unknown: its head over its text. */
-function textView(op: string, text: string): NativeToolView {
+function textView(op: string, text: string): View {
 	const rest = restOf(text);
 	return { head: head(op, summaryOf(text) || undefined), body: rest === "" ? [] : [kit.md(rest)] };
 }
 
-/** The result as a native view; undefined while it is a progress update (the call view stands then). */
-export function describeResult(result: ViewResult, options: Pick<RenderResultOptions, "isPartial">): NativeToolView | undefined {
-	if (options.isPartial) return undefined;
+function resultView(result: ViewResult): View {
 	const text = textOf(result);
 	const d = result.details;
 	if (!isRecord(d) || typeof d.op !== "string") return textView("result", text);
@@ -397,4 +430,9 @@ export function describeResult(result: ViewResult, options: Pick<RenderResultOpt
 		case "preview":
 			return textView("preview", text);
 	}
+}
+
+/** The result as nodes; undefined while it is a progress update (the call view stands then). */
+export function renderResult(result: ViewResult, options: Pick<ToolRenderResultOptions, "isPartial">): UiNode | undefined {
+	return options.isPartial ? undefined : viewNode(resultView(result));
 }

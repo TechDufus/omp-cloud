@@ -16,8 +16,6 @@ export interface Summary {
 	frames: number;
 	rejected: number;
 	views: ViewComparison;
-	/** omp's own per-frame `rows` count (`PI_TUI_NATIVE_STATS=1`): the frames it logged, the most rows in one and in the last, when its log was readable. */
-	stats: { frames: number; maxRows: number; lastRows: number } | undefined;
 	/** The Subagents strip of the ANSI wait view (and of the launch and `/jobs` captures taken while the cloud turn runs): the cloud agent must be in it. */
 	strip?: StripFinding[];
 	/** The cloud job's `/jobs` Output tail midway through the turn. */
@@ -119,32 +117,14 @@ export async function checkSubagentStrip(dir: string, cloudIds: readonly string[
 	return found;
 }
 
-export function analyze(result: Replay, stats: Summary["stats"]): Summary {
+export function analyze(result: Replay): Summary {
 	const findings = [...result.rows.values()];
 	return {
 		rows: { total: findings.length, cloud: findings.filter(f => f.cloud).length, other: findings.filter(f => !f.cloud).length, findings },
 		frames: result.frames,
 		rejected: result.rejected.length,
 		views: compareViews(result.views.values()),
-		stats,
 	};
-}
-
-/** `PI_TUI_NATIVE_STATS=1` makes omp's debug log say `TSP frame` with the `rows` count of every frame it sends. */
-export function parseStats(log: string): Summary["stats"] {
-	let frames = 0;
-	let maxRows = 0;
-	let lastRows = 0;
-	for (const line of log.split("\n")) {
-		if (!line.includes("TSP frame")) continue;
-		const rows = /"rows"\s*:\s*(\d+)|\brows[=:]\s*(\d+)/.exec(line);
-		const value = Number(rows?.[1] ?? rows?.[2]);
-		if (!Number.isFinite(value)) continue;
-		frames++;
-		maxRows = Math.max(maxRows, value);
-		lastRows = value;
-	}
-	return frames === 0 ? undefined : { frames, maxRows, lastRows };
 }
 
 export function printSummary(summary: Summary | undefined, outDir: string): void {
@@ -156,8 +136,7 @@ export function printSummary(summary: Summary | undefined, outDir: string): void
 		return;
 	}
 	out(`TSP record: ${summary.frames} frames replayed${summary.rejected > 0 ? `, ${summary.rejected} ops rejected by the reference applier` : ""}`);
-	if (summary.stats !== undefined) out(`omp's own count (PI_TUI_NATIVE_STATS): ${summary.stats.frames} frames logged, most rows in one frame ${summary.stats.maxRows}, in the last ${summary.stats.lastRows}`);
-	out("\n(a) fallback `rows` nodes");
+	out("\n(a) `rows` nodes (pre-painted ANSI rows: a canvas or a rows object; omp-cloud's should draw structured nodes)");
 	count("rows nodes, any component", summary.rows.total);
 	count("rows nodes from omp-cloud surfaces", summary.rows.cloud, "goal: 0");
 	count("rows nodes from other components", summary.rows.other);

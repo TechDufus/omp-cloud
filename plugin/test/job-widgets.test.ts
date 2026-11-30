@@ -1,25 +1,39 @@
 import { describe, expect, test } from "bun:test";
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { JobWidgetRegistry } from "@oh-my-pi/pi-coding-agent/job-widgets/types";
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
+import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
 import { cloudJobViews, type WidgetHost } from "../src/job-widgets";
 
 const job = (id: string): AsyncJob => ({ id, type: "task", status: "running", startTime: 0, label: id, abortController: new AbortController(), promise: Promise.resolve() });
 
 const view = (title: string, updatedAt = 1, stage = "working"): JobWidgetView => ({ title, stage, blocks: [{ kind: "text", text: title }], state: "live", updatedAt });
 
-/** What omp's own registry does for the plugin's tests: a view per job id, and a record of every call. */
+/** What omp's own registry does for the plugin's tests: a view and a caption per job id, and a record of every call. */
 class FakeRegistry implements JobWidgetRegistry {
 	readonly seen: string[] = [];
+	readonly captioned: string[] = [];
+	readonly requested: string[] = [];
 	readonly forgotten: string[] = [];
 	readonly listeners = new Set<() => void>();
 	disposed = 0;
 
-	constructor(readonly own: Record<string, JobWidgetView> = {}) {}
+	constructor(
+		readonly own: Record<string, JobWidgetView> = {},
+		readonly captions: Record<string, string> = {},
+	) {}
 
 	view(j: AsyncJob): JobWidgetView | undefined {
 		this.seen.push(j.id);
 		return this.own[j.id];
+	}
+
+	caption(j: AsyncJob): string | undefined {
+		this.captioned.push(j.id);
+		return this.captions[j.id];
+	}
+
+	requestCaption(j: AsyncJob): void {
+		this.requested.push(j.id);
 	}
 
 	subscribe(listener: () => void): () => void {
@@ -55,6 +69,18 @@ describe("the wrapper registry", () => {
 		expect(host.widgets?.view(job("bg_2"))).toBeUndefined();
 		// A cloud job never reaches omp's registry, which would start a cheap model writing it a spec.
 		expect(omp.seen).toEqual(["bg_1", "bg_2"]);
+	});
+
+	test("a caption is omp's for every other job; a cloud job's own view has none and never asks omp for one", () => {
+		const omp = new FakeRegistry({}, { bg_1: "runs the suite until it ends", FixGreeting: "omp's caption of a bash job that took the id" });
+		const host = new Host(omp);
+		cloudJobViews(host)?.set("FixGreeting", view("cloud"));
+		expect(host.widgets?.caption(job("bg_1"))).toBe("runs the suite until it ends");
+		expect(host.widgets?.caption(job("FixGreeting"))).toBeUndefined();
+		host.widgets?.requestCaption(job("bg_1"));
+		host.widgets?.requestCaption(job("FixGreeting"));
+		expect(omp.captioned).toEqual(["bg_1"]);
+		expect(omp.requested).toEqual(["bg_1"]);
 	});
 
 	test("it stands in the manager's slot, once, and answers with the same registry each time", () => {

@@ -30,8 +30,8 @@
  */
 
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, type AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import type { JobWidgetBlock, JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
-import { getContextMeterThresholds } from "@oh-my-pi/pi-tui/chrome/context-thresholds";
+import type { JobWidgetBlock, JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
+import { contextMeterThresholds } from "./cloud-job";
 import { clip, formatCost, formatDuration, formatTokens } from "./format";
 import { eventPayload, isRecord } from "./guards";
 import { cloudJobViews } from "./job-widgets";
@@ -138,7 +138,7 @@ function childView(child: Child, stage: string, now: number): JobWidgetView {
 	const blocks: JobWidgetBlock[] = [];
 	if (p?.context && p.context.window > 0) {
 		const share = p.context.tokens / p.context.window;
-		const { warn, bad } = getContextMeterThresholds(p.context.window);
+		const { warn, bad } = contextMeterThresholds(p.context.window);
 		blocks.push({
 			kind: "meter",
 			label: "context",

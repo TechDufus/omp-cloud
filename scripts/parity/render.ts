@@ -270,7 +270,7 @@ function tsp(node: Wire, showRoles: boolean): string {
 			body = `<hr>`;
 			break;
 		case "rows":
-			body = `<pre class="code" style="border:1px dashed #f38ba8">${escapeHtml(stripAnsi(Array.isArray(p.lines) ? p.lines.join("\n") : ""))}\n(rows: fallback)</pre>`;
+			body = `<pre class="code" style="border:1px dashed #f38ba8">${escapeHtml(stripAnsi(Array.isArray(p.lines) ? p.lines.join("\n") : ""))}\n(rows: pre-painted)</pre>`;
 			break;
 		default:
 			body = `<div class="t" style="opacity:.6">[${node.k}] ${textOf(node)}</div>${kids}`;
@@ -314,7 +314,7 @@ const names = (await readdir(join(dir, "ansi"))).filter(name => name.endsWith(".
 const captures = new Map<string, string[]>();
 for (const name of names) captures.set(name.replace(/\.ansi$/, ""), trimmed(await readFile(join(dir, "ansi", name), "utf8")));
 
-// ANSI pass: omp's classic renderer, one PNG per capture.
+// ANSI pass: omp's plain-terminal painters, one PNG per capture.
 for (const [name, lines] of captures) {
 	const columns = Math.max(...lines.map(line => [...stripAnsi(line)].length), 20);
 	await screenshot(PAGE(panel(`ansi · ${name}`, lines)), join(out, `ansi-${name}.png`), columns, lines.length, 1);

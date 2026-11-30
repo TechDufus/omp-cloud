@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { AsyncJobManager, type AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { JobWidgetRegistry } from "@oh-my-pi/pi-coding-agent/job-widgets/types";
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
-import { buildJobTree } from "@oh-my-pi/pi-tui/overlays/job-tree";
+import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
+import { buildJobTree } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/job-tree";
 import { eventLines } from "../src/event-lines";
 import { CloudJobs } from "../src/cloud-jobs";
 import type { ThreadDetail, ThreadEvent } from "../src/types";
@@ -52,6 +52,8 @@ function ompRegistry(): OmpRegistry {
 			asked.push(job.id);
 			return undefined;
 		},
+		caption: () => undefined,
+		requestCaption: job => void asked.push(job.id),
 		subscribe: () => () => {},
 		forget: () => {},
 		dispose: () => {},

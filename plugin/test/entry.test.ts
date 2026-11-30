@@ -32,7 +32,7 @@ const UNSERVED = new Error("Cannot find package '@oh-my-pi/pi-coding-agent' impo
 
 describe("the extension entry", () => {
 	test("on an omp older than the minimum it says the omp is too old, and registers only the explaining command and a session_start notice", async () => {
-		const { pi, got } = recorder("18.12.2");
+		const { pi, got } = recorder("19.2.9");
 		await ompCloudWith(pi, () => Promise.reject(OLD));
 
 		expect(got.tools).toEqual([]);
@@ -41,8 +41,8 @@ describe("the extension entry", () => {
 		expect(got.events.map(e => e.name)).toEqual(["session_start"]);
 		expect(got.commands[0]?.description).toBe("omp-cloud could not load: Cannot find package '@oh-my-pi/pi-natives' imported from /repo/node_modules/@oh-my-pi/pi-tui/src/utils.ts");
 
-		const message = `☁ omp-cloud needs omp 18.12.3 or newer; this omp is 18.12.2 (${process.execPath}) and cannot load it (Cannot find package '@oh-my-pi/pi-natives' imported from /repo/node_modules/@oh-my-pi/pi-tui/src/utils.ts). Run Tern's omp, or update this one.`;
-		expect(loadFailure(OLD, "18.12.2").message).toBe(message);
+		const message = `☁ omp-cloud needs omp 19.3.0 or newer; this omp is 19.2.9 (${process.execPath}) and cannot load it (Cannot find package '@oh-my-pi/pi-natives' imported from /repo/node_modules/@oh-my-pi/pi-tui/src/utils.ts). Run Tern's omp, or update this one.`;
+		expect(loadFailure(OLD, "19.2.9").message).toBe(message);
 
 		const shown = fakeHost();
 		await got.commands[0]?.handler("list", shown.host);
@@ -54,9 +54,9 @@ describe("the extension entry", () => {
 	});
 
 	test("on a new enough omp the failure is the plugin's own: the error, what to do, and no claim that the omp is old", async () => {
-		const { pi, got } = recorder("18.12.5");
+		const { pi, got } = recorder("19.3.1");
 		await ompCloudWith(pi, () => Promise.reject(UNSERVED));
-		const message = "☁ omp-cloud could not load in omp 18.12.5 (Cannot find package '@oh-my-pi/pi-coding-agent' imported from /home/u/.omp/plugins/omp-cloud/src/cloud-jobs.ts). Update omp-cloud (omp plugin upgrade), or report this error.";
+		const message = "☁ omp-cloud could not load in omp 19.3.1 (Cannot find package '@oh-my-pi/pi-coding-agent' imported from /home/u/.omp/plugins/omp-cloud/src/cloud-jobs.ts). Update omp-cloud (omp plugin upgrade), or report this error.";
 		const shown = fakeHost();
 		await got.commands[0]?.handler("", shown.host);
 		await got.events[0]?.handler({}, shown.host);
@@ -70,15 +70,15 @@ describe("the extension entry", () => {
 	});
 
 	test("a prerelease of the minimum, a newer omp, an unreadable version and no version are none of them too old", () => {
-		expect(ompTooOld("18.12.3")).toBe(false);
-		expect(ompTooOld("18.12.3-dev.4")).toBe(false);
-		expect(ompTooOld("18.13.0")).toBe(false);
-		expect(ompTooOld("19.0.0")).toBe(false);
+		expect(ompTooOld("19.3.0")).toBe(false);
+		expect(ompTooOld("19.3.0-dev.4")).toBe(false);
+		expect(ompTooOld("19.4.0")).toBe(false);
+		expect(ompTooOld("20.0.0")).toBe(false);
 		expect(ompTooOld("nightly")).toBe(false);
 		expect(ompTooOld(undefined)).toBe(false);
-		expect(ompTooOld("18.12.2")).toBe(true);
-		expect(ompTooOld("18.11.9")).toBe(true);
-		expect(ompTooOld("17.99.99")).toBe(true);
+		expect(ompTooOld("19.2.9")).toBe(true);
+		expect(ompTooOld("19.2.0")).toBe(true);
+		expect(ompTooOld("18.99.99")).toBe(true);
 		expect(loadFailure(OLD, undefined).message).toBe("☁ omp-cloud could not load in this omp (Cannot find package '@oh-my-pi/pi-natives' imported from /repo/node_modules/@oh-my-pi/pi-tui/src/utils.ts). Update omp-cloud (omp plugin upgrade), or report this error.");
 	});
 
