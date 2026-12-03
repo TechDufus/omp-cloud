@@ -116,9 +116,10 @@ function agentName(t: { id: string; name: string; title?: string }, carried?: st
 	return carried || AGENT_IDS.get(t.id) || cloudJobId(t);
 }
 
-/** The first line of a task, as an agent row's one-line summary. */
+/** A task as an agent row's one-line summary: its first line of prose, past blank lines and Markdown headings (`# Target`), which name a section rather than the work. */
 function taskSummary(task: string): string {
-	return clip(cleanText(task.trim().split("\n", 1)[0] ?? ""), 80);
+	const line = task.split("\n").find(l => l.trim() !== "" && !/^\s*#{1,6}\s/.test(l)) ?? "";
+	return clip(cleanText(line.trim().replace(/^[-*+]\s+|^\d+[.)]\s+/, "")), 80);
 }
 
 /**
@@ -198,7 +199,7 @@ function callView(args: unknown): View {
 			const spawns = spawnsOf(args);
 			return {
 				head: head("delegate", spawns.length > 0 ? plural(spawns.length, "task") : undefined),
-				body: spawns.map((s, i) => agentNode({ name: cloudJobId({ id: "", name: s.name, title: s.task }), key: `task-${i}`, task: taskSummary(s.task), assignment: s.task, status: "pending", expanded: false })),
+				body: spawns.map((s, i) => agentNode({ name: cloudJobId({ id: "", name: s.name, title: taskSummary(s.task) }), key: `task-${i}`, task: s.name !== "" ? clip(cleanText(s.name), 80) : taskSummary(s.task), assignment: s.task, status: "pending", expanded: false })),
 			};
 		}
 		case "send":
@@ -358,7 +359,7 @@ function delegateView(d: Extract<OpDetails, { op: "delegate" }>, expanded: boole
 			name: agentName({ id: o.thread, name: o.name }, o.agent ?? o.job),
 			status: "pending",
 			expanded,
-			task: spawn && spawn.task !== "" ? taskSummary(spawn.task) : clip(cleanText(o.name), 80),
+			task: o.name !== "" ? clip(cleanText(o.name), 80) : spawn && spawn.task !== "" ? taskSummary(spawn.task) : "",
 			...(spawn && spawn.task !== "" ? { assignment: spawn.task } : {}),
 			model: o.model,
 			badges,
