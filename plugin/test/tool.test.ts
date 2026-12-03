@@ -522,11 +522,11 @@ describe("/cloud verbs sharing the tool's thread resolution", () => {
 		]);
 		expect(state.reqs.find(r => r.path === `/api/v1/threads/${ID}/messages`)?.json).toEqual({ text: "more work" });
 
+		// A finished thread shows its latest turn as the agent-shaped turn card, as the hub's Open does.
 		await cloud.handle("show greeting", host.host as never);
-		const plain = cardPlain(pi.sent[0]?.message.details as CardDetails);
-		expect(plain[0]).toBe(`Fix greeting bug · ${ID} · archived · 1 turn · anthropic/claude-sonnet-5-5`);
-		expect(plain).toContain("Add Greet");
-		expect(plain).toContain("context 19K / 200K · $0.42 · 7 requests · 12 tool calls");
+		const shown = pi.sent[0]?.message.details as CardDetails;
+		expect(shown.kind).toBe("turn");
+		expect(cardPlain(shown)[0]).toContain("Fix greeting bug");
 
 		expect(cloud.complete("show ")).toEqual([{ value: `show ${ID}`, label: ID, description: "Fix greeting bug" }]);
 		expect(cloud.complete("send gree")).toEqual([{ value: `send ${ID}`, label: ID, description: "Fix greeting bug" }]);
@@ -545,7 +545,7 @@ describe("tool views against the API", () => {
 
 	const nodes = (view: Tree): Tree[] => (view.c ?? []).flatMap(walk);
 
-	test("status and list of a thread are omp job tiles, never rows, drawn from what the service sent", async () => {
+	test("status and list of a thread are agent rows, as omp draws its own subagents, drawn from what the service sent", async () => {
 		state.detail = detail({
 			id: ID,
 			title: "Add Greet",
@@ -560,14 +560,14 @@ describe("tool views against the API", () => {
 		const status = viewOf(await call(cloud, host, { op: "status", thread: ID }));
 		expect(status.p?.head).toEqual([{ t: "waiting on 1 job", s: "toolTitle strong" }]);
 		expect(status.p?.tone).toBe("info");
-		const roles = nodes(status).flatMap(n => (typeof n.p?.role === "string" ? [n.p.role] : []));
-		expect(roles).toEqual(expect.arrayContaining(["omp.job.tiles", "omp.job.tile"]));
+		const agents = nodes(status).filter(n => n.k === "agent");
+		expect(agents.map(a => a.key)).toEqual([ID]);
+		expect(agents[0]?.p).toMatchObject({ name: "AddGreet", agent: "cloud", status: "running", stats: { tools: 12, requests: 7, cost: 0.42, contextLabel: "19K / 200K" } });
 		expect(nodes(status).filter(n => n.k === "canvas")).toEqual([]);
-		expect(JSON.stringify(status.c)).toContain("bash: bun test");
 
 		const listed = viewOf(await call(cloud, host, { op: "list" }));
 		expect(nodes(listed).filter(n => n.k === "canvas")).toEqual([]);
-		expect(nodes(listed).some(n => n.p?.role === "omp.job.tile")).toBe(true);
+		expect(nodes(listed).filter(n => n.k === "agent").map(a => a.key)).toEqual([ID]);
 	});
 });
 

@@ -6,17 +6,19 @@
  * tooltips to read; a terminal has the `/cloud` command each button runs written out) the tree reads `nativeRendering()`.
  */
 
+import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { MessageRenderer } from "@oh-my-pi/pi-coding-agent";
-import { computed, derivedNode, nativeRendering, nativeSupports, signal } from "@oh-my-pi/pi-tui";
-import { type CloudJobThread, cloudJobTile, shortDate } from "./cloud-job";
+import { computed, nativeRendering, nativeSupports, signal } from "@oh-my-pi/pi-tui";
+import type { TspCardStatus, TspTone } from "@oh-my-pi/pi-wire";
+import { agentNode, contextStats, childAgentNodes, type CloudAgentView, LIVE_AGENTS, progressStats, progressTool, threadAgentView } from "./agent-node";
+import { type CloudJobThread, cloudJobId, shortDate } from "./cloud-job";
 import { CARD_TYPE } from "./conversation";
 import { eventLines, lineLabel, lineText } from "./event-lines";
 import { clip, diffstat, formatCost, formatTokens, phaseIcon, plural, prLine, pushedText, stateIcon, threadHeading, truncateText } from "./format";
 import { isRecord } from "./guards";
-import { jobTileNode, jobWidgetNode } from "./job-tiles";
 import { repoKey, repoLabel, type RepoRef } from "./repo-key";
 import type { Login, PendingQuestion, Question, QuestionOption, ThreadActivity, ThreadEvent, ThreadMetrics, ThreadOrigin, ThreadPhase, ThreadResult, ThreadSummary, TurnState, Whoami } from "./types";
-import { type Child, card, col, compact, item, kv, list, md, node, propNode, row, span, stableKey, text, type TspSpan, type UiHandlers, type UiNode } from "./ui";
+import { type Child, card, col, compact, item, kv, list, md, node, row, span, stableKey, text, type TspSpan, type UiHandlers, type UiNode } from "./ui";
 import { overflowText } from "./watch";
 
 export { CARD_TYPE };
@@ -99,6 +101,8 @@ export interface LaunchCard extends ThreadCardBase {
 	repo: { name: string; baseRef: string; localBranch: string; branch: string };
 	/** The thread works in an empty repository the service made; nothing of this machine shipped. Absent on cards of older plugins, which always shipped a repository. */
 	scratch?: boolean;
+	/** The thread was handed off read-only (`policy.readOnly`, plan mode): nothing it changes is pushed. Absent when it was not, and on cards of older plugins. */
+	readOnly?: boolean;
 	commits: number;
 	/** The first 8 characters of the commit a delta handoff builds on; `""` when the whole history shipped. */
 	base: string;
@@ -144,6 +148,22 @@ export interface TurnCard extends ThreadCardBase {
 	reply: string;
 	error: string;
 	events: { kind: string; text: string }[];
+	/** The turn's numbers for the agent row's stats strip. Absent on cards of older plugins: their head shows `duration` and `cost` as written. */
+	stats?: TurnStats;
+}
+
+/** What a finished turn used, as a turn card keeps it. */
+export interface TurnStats {
+	requests: number;
+	tools: number;
+	/** Input, output and cache-write tokens. */
+	tokens: number;
+	/** USD. */
+	cost: number;
+	/** Context use at the turn's end; absent when the service did not report it. */
+	context?: { tokens: number; window: number };
+	/** The turn's run time; absent when it has no start or end time. */
+	ms?: number;
 }
 
 export interface QuestionCard extends ThreadCardBase {
@@ -547,16 +567,28 @@ export const QUESTIONS = new QuestionLedger();
 /** How a hand-off stands: the state of the newest turn the session knows of the thread; `unknown` until the session has a record of it (a transcript resumed from yesterday says nothing live). */
 type LaunchState = "unknown" | "running" | "done" | "error" | "cancelled";
 
-/** The state of a hand-off's thread and the turn it is read from: the hand-off's first turn, and the turn after it that the thread has moved on to. */
+/**
+ * The state of a hand-off's thread and the turn it is read from: the newest turn the ledger knows of the thread; while it
+ * knows none, what the session's job of the thread last reported ({@link LIVE_AGENTS}).
+ */
 function launchState(d: LaunchCard): { state: LaunchState; turn: number } {
 	const newest = QUESTIONS.newestTurn(d.thread);
-	if (!newest) return { state: "unknown", turn: 1 };
+	if (!newest) {
+		const live = LIVE_AGENTS.progress(d.thread)?.status;
+		return { state: live === undefined ? "unknown" : LIVE_STATE[live], turn: 1 };
+	}
 	const state = newest.state === "done" ? "done" : newest.state === "failed" ? "error" : newest.state === "cancelled" ? "cancelled" : "running";
 	return { state, turn: newest.id };
 }
 
-/** A hand-off's native tone, as omp's task card tones a job; neutral (and no status chip) while the session has no word on it. */
-const LAUNCH_TONE = { unknown: "neutral", running: "pending", done: "success", error: "error", cancelled: "muted" } as const;
+/** A job's progress status as a hand-off's state. */
+const LIVE_STATE = { pending: "running", running: "running", completed: "done", failed: "error", aborted: "cancelled" } as const satisfies Record<AgentProgress["status"], LaunchState>;
+
+/** A hand-off's state as its head's status: one the session has no word on was still handed off. */
+const LAUNCH_STATUS = { unknown: "done", running: "running", done: "done", error: "error", cancelled: "cancelled" } as const satisfies Record<LaunchState, TspCardStatus>;
+
+/** A hand-off's state as its agent's status: idle while the session has no word on it. */
+const LAUNCH_AGENT = { unknown: "idle", running: "running", done: "done", error: "failed", cancelled: "aborted" } as const satisfies Record<LaunchState, CloudAgentView["status"]>;
 
 // ---------------------------------------------------------------------------
 // Model-visible text
@@ -897,38 +929,36 @@ export function hoverRows(t: InventoryThread, repo: string, at: number): { k: st
 	return rows.filter(([, v]) => v !== "").map(([k, v]) => ({ k, v }));
 }
 
-/**
- * One thread as the job tile omp draws for its own jobs, keyed by the thread id. Its hover card (Tern mounts it when
- * the pointer rests on the tile) holds the thread's whole widget, then a block of details. `live: false` freezes its
- * clocks where `at` left them, for views that are history (a list card or tool result in the transcript); the hub's
- * tiles are live.
- */
-export function nativeTile(t: InventoryThread, repo: string, at: number, live: boolean): UiNode {
-	const drawn = cloudJobTile(jobThread(t), at);
-	const tile = live ? drawn : { ...drawn, live: false };
-	const hovercard = propNode(col([...(tile.widget ? [jobWidgetNode(tile.widget)] : []), node("kv", { items: hoverRows(t, repo, at), layout: "grid" })], { role: "omp.cloud.hovercard", gap: "md" }));
-	return derivedNode(jobTileNode(tile, t.id), props => ({ ...props, hovercard }));
-}
-
-/** What a thread that waits for the user asks, and how to answer; shown under the tiles of its repository. */
+/** What a thread that waits for the user asks, and how to answer; shown under the agent rows of its repository. */
 export function nativeAsk(t: InventoryThread): UiNode {
 	const rows = compact([t.question === "" ? undefined : text([span(t.question, "warning")], { wrap: "word" }), text([span(`/cloud answer ${t.id.slice(-6)}`, "dim")], { wrap: "none" })]);
 	return col(rows, { role: "omp.cloud.ask", gap: "xs" }, `ask-${t.id}`);
 }
 
-/** The rows a terminal shows under a thread's tile: its title when a name stands in for it, and its result (Tern has both in the tile's hover card). */
-function tileDetail(t: InventoryThread): string[] {
-	const rows = titleRows(t);
-	if (t.question === "" && t.result) rows.push(resultLine(t.result));
-	return rows;
+/**
+ * One list thread as omp's agent row, keyed by its id: the name the session knows it by, its heading, status, model, badges
+ * and stats, and as its folded body the details (title, result, the hover card's facts). The list is history, so the row's
+ * clocks are where `at` left them; a turn the session follows runs live.
+ */
+export function inventoryAgent(t: InventoryThread, repo: string, at: number): UiNode {
+	const j = jobThread(t);
+	const body = compact([...titleRows(t).map(line => text([span(line, "muted")], { wrap: "word" })), t.question === "" && t.result ? text([span(resultLine(t.result), "dim")], { wrap: "word" }) : undefined, kv(hoverRows(t, repo, at).map(r => [r.k, r.v] as const), { layout: "grid" })]);
+	return agentNode(threadAgentView({ ...j, model: t.model, thinking: t.thinking }, { name: AGENT_IDS.get(t.id) ?? cloudJobId(t), now: at, expanded: false, body: col(body, { gap: "xs" }), on: FOLD_LOCAL }));
 }
 
-/** A repository's tiles: one wrapping row in Tern; a terminal cannot wrap a row, so it stacks them with each thread's detail under it. */
-function groupTiles(g: InventoryGroup, at: number): UiNode {
-	if (nativeRendering()) return row(g.threads.map(t => nativeTile(t, g.label, at, false)), { role: "omp.job.tiles", gap: "none", wrap: true });
+/**
+ * A repository's agent rows. A terminal cannot unfold a row, so under each it writes what the folded body leads with: the
+ * title when a name stands in for it, the latest turn's failure, and the result unless the thread asks something.
+ */
+function groupAgents(g: InventoryGroup, at: number): UiNode {
+	const p = { role: "omp.cloud.agents", gap: "none" } as const;
+	if (nativeRendering()) return col(g.threads.map(t => inventoryAgent(t, g.label, at)), p);
 	return col(
-		g.threads.flatMap(t => [nativeTile(t, g.label, at, false), ...tileDetail(t).map(line => text([span(`  ${line}`, "dim")], { wrap: "word" }))]),
-		{ role: "omp.job.tiles", gap: "xs" },
+		g.threads.flatMap(t => {
+			const lines = [...titleRows(t), ...(t.latest === "failed" && t.latestError !== "" ? [t.latestError] : []), ...(t.question === "" && t.result ? [resultLine(t.result)] : [])];
+			return [inventoryAgent(t, g.label, at), ...lines.map(line => text([span(`  ${line}`, "dim")], { wrap: "word" }))];
+		}),
+		p,
 	);
 }
 
@@ -944,13 +974,13 @@ function groupSection(g: InventoryGroup, at: number, folded: boolean): UiNode {
 			collapsible: true,
 			collapsed: folded && nativeRendering(),
 		},
-		[() => groupTiles(g, at), ...g.threads.filter(waitsForYou).map(nativeAsk)],
+		[() => groupAgents(g, at), ...g.threads.filter(waitsForYou).map(nativeAsk)],
 		stableKey(g.key),
 		FOLD_LOCAL,
 	);
 }
 
-/** The list card: a collapsible section per repository holding a job tile per thread. */
+/** The list card: a collapsible section per repository holding an agent row per thread. */
 export function nativeInventory(d: InventoryCard): UiNode {
 	const cost = listedCost(d);
 	const header = row(
@@ -1148,17 +1178,6 @@ function lead(b: Build, glyph: string, token: string): TspSpan[] {
 /** A toggle that must not reach the host's own: the host folds the whole card on a toggle that bubbles to it, and a section inside the card folds by itself. */
 const FOLD_LOCAL: UiHandlers = { onToggle: () => {} };
 
-/** Part spans joined by a dim ` · `; an empty part is left out. */
-function joinSpans(parts: readonly (readonly TspSpan[] | undefined)[]): TspSpan[] {
-	const out: TspSpan[] = [];
-	for (const part of parts) {
-		if (!part || part.length === 0) continue;
-		if (out.length > 0) out.push(span(" · ", "dim"));
-		out.push(...part);
-	}
-	return out;
-}
-
 /** A collapsible section of one line per entry, in the colour `token` names. */
 function lineSection(key: string, title: string, lines: readonly string[], token: string): UiNode {
 	return node(
@@ -1170,84 +1189,165 @@ function lineSection(key: string, title: string, lines: readonly string[], token
 	);
 }
 
-/** The glyph and token that lead a known hand-off's head in a terminal. */
-const LAUNCH_LEAD = { running: ["●", "accent"], done: ["✓", "success"], error: ["✕", "error"], cancelled: ["–", "muted"] } as const;
-
-/** A hand-off as a card: the facts as a `kv`, the files that shipped or stayed back and the warnings as sections. */
-function launchNode(d: LaunchCard, b: Build): UiNode {
-	const { state, turn } = launchState(d);
-	const { title, note } = cardHead(d);
-	const word = state === "error" ? "failed" : state;
-	const stage = state === "unknown" ? "" : b.term ? ` · ${turn > 1 ? `turn ${turn} ${word}` : word}` : turn > 1 ? ` · turn ${turn}` : "";
-	const untracked = untrackedLines(d);
-	const children = compact([
-		kv(launchRows(d), { layout: "grid" }, "facts"),
-		untracked.length > 0 ? lineSection("untracked", "Untracked files shipped", untracked, "path") : undefined,
-		d.withheld.length > 0 ? lineSection("withheld", "Left on this machine (credential-named)", d.withheld, "path") : undefined,
-		d.warnings.length > 0 ? lineSection("warnings", "Warnings", d.warnings, "warning") : undefined,
-	]);
-	const [glyph, token] = state === "unknown" || !b.term ? (["☁", "accent"] as const) : LAUNCH_LEAD[state];
-	return card(
-		{
-			role: "omp.cloud.launch",
-			tone: LAUNCH_TONE[state],
-			...(state === "unknown" ? {} : { status: state }),
-			head: [span(`${glyph} `, token), span("Handed off to ", "muted"), span(title, "strong"), ...(stage === "" ? [] : [span(stage, "muted")]), ...(note ? [span(`: ${note}`, "muted")] : [])],
-			collapsible: true,
-			collapsed: !b.expanded,
-			preview: { lines: PREVIEW_LINES },
-		},
-		children,
-		"card",
-	);
+/** The name a thread's agent goes by on its cards: the agent id the session registered, else the job id omp's tray gives it. */
+function agentName(d: { thread: string; name: string }, title = ""): string {
+	return AGENT_IDS.get(d.thread) ?? cloudJobId({ id: d.thread, name: d.name, title });
 }
 
-/** A turn's result as a card: its state is the status chip, then the metrics, the diffstat and push line, the reply (or the error) and the events. */
-function turnNode(d: TurnCard, b: Build): UiNode {
-	const ok = d.state === "done";
-	const { title, note } = cardHead(d);
-	const metrics = joinSpans([d.duration ? [span(d.duration, "muted")] : undefined, d.model ? [span(d.model, "muted")] : undefined, d.cost ? [span(d.cost, "muted")] : undefined]);
-	const children: UiNode[] = [];
-	if (metrics.length > 0) children.push(text(metrics, { wrap: "none", truncate: "end" }, "metrics"));
-	if (ok) {
-		const push = d.pushed ? [span(pushedText(d), "success")] : d.pushError ? [span(`push failed: ${clip(d.pushError, 120)}`, "error")] : [span("not pushed", "muted")];
-		const result = joinSpans([[span(`+${d.insertions}`, "ins"), span(" "), span(`−${d.deletions}`, "del")], [span(plural(d.filesChanged, "file"), "muted")], push, [span(d.head ? `${d.branch} @ ${d.head.slice(0, 8)}` : d.branch, "mono")]]);
-		children.push(text(result, { wrap: "word" }, "result"));
-		if (d.prUrl) children.push(text([span(prLine(d.prUrl), "mono")], { wrap: "none", truncate: "end" }, "pr"));
-	}
-	const body = !ok && d.error ? d.error : d.reply;
-	if (body) children.push(md(body, { role: "omp.cloud.reply" }, "reply"));
-	if (d.events.length > 0) {
-		children.push(
-			node(
-				"section",
-				{ head: [span(`events (${d.events.length})`, "muted")], collapsible: true, collapsed: !b.expanded },
-				d.events.map(e => {
-					const label = lineLabel(e);
-					return text([...(label === undefined ? [] : [span(`${label}: `, "dim")]), span(e.text, "dim")], { wrap: "word" });
-				}),
-				"events",
-				FOLD_LOCAL,
-			),
-		);
-	}
-	return card(
+/** What a thread's `tool` head shows: its status and clock, the agent's name, short facts and badges. */
+interface ThreadHead {
+	role: string;
+	thread: string;
+	target: string;
+	status: TspCardStatus;
+	meta: string[];
+	badges?: { text: string; tone?: TspTone }[];
+	tone?: TspTone;
+	/** Running: ms already elapsed. */
+	age?: number;
+	/** Settled: the run time. */
+	took?: number;
+}
+
+/**
+ * A thread the way omp's task card draws its subagents: a `tool` head (`Cloud`, the agent's name) over the agent's row.
+ * Folded, the card keeps the agent's row (`preview: "children"` in Tern: the row is folded itself, so its head line with the
+ * live call and stats shows and its body waits behind its own disclosure); a terminal keeps the agent's line under it, all a
+ * folded agent paints. The facts end with the short id the `/cloud` commands take, unless the name already ends with it.
+ */
+function threadTool(h: ThreadHead, b: Build, agent: UiNode): UiNode {
+	const short = h.thread.slice(-6);
+	return node(
+		"tool",
 		{
-			role: "omp.cloud.turn",
-			tone: ok ? "success" : "error",
-			status: ok ? "done" : "error",
-			head: [...lead(b, ok ? "✓" : "✕", ok ? "success" : "error"), span(title, "strong"), span(` · turn ${d.turn} ${d.state}`, "muted"), ...(d.title || note ? [span(`: ${d.title || note}`)] : [])],
+			name: "cloud",
+			title: "Cloud",
+			target: h.target,
+			targetKind: "text",
+			status: h.status,
+			...(h.age === undefined ? {} : { age: h.age }),
+			...(h.took === undefined ? {} : { took: h.took }),
+			meta: h.target.endsWith(short) ? h.meta : [...h.meta, short],
+			...(h.badges && h.badges.length > 0 ? { badges: h.badges } : {}),
+			frame: "card",
 			collapsible: true,
 			collapsed: !b.expanded,
-			preview: { lines: PREVIEW_LINES },
+			preview: b.term ? { lines: PREVIEW_LINES } : "children",
+			role: h.role,
+			...(h.tone ? { tone: h.tone } : {}),
 		},
-		children,
+		agent,
 		"card",
 	);
 }
 
 /**
- * A question as a card, its options listed the way omp's ask dialog lists them (`omp.ask.option` / `omp.ask.check` items,
+ * A hand-off: the agent's row follows its thread (the ledger's newest turn; the session's job of it gives the call in
+ * flight, its clock and the running stats while the turn runs, the settled stats after), the prompt is its assignment, the
+ * hand-off's facts (a `kv`, the files that shipped or stayed back and the warnings as sections) its body, and the agents
+ * it started nest under it.
+ */
+function launchNode(d: LaunchCard, b: Build): UiNode {
+	const { state, turn } = launchState(d);
+	const live = LIVE_AGENTS.progress(d.thread);
+	const running = state === "running" && live?.status === "running";
+	const now = Date.now();
+	const name = agentName(d);
+	const heading = threadHeading({ name: d.name, title: d.prompt }, 80);
+	const untracked = untrackedLines(d);
+	const facts = compact([
+		kv(launchRows(d), { layout: "grid" }, "facts"),
+		untracked.length > 0 ? lineSection("untracked", "Untracked files shipped", untracked, "path") : undefined,
+		d.withheld.length > 0 ? lineSection("withheld", "Left on this machine (credential-named)", d.withheld, "path") : undefined,
+		d.warnings.length > 0 ? lineSection("warnings", "Warnings", d.warnings, "warning") : undefined,
+	]);
+	const agent = agentNode({
+		name,
+		key: d.thread,
+		task: turn > 1 ? [span(heading), span(` · turn ${turn}`, "muted")] : heading,
+		assignment: d.prompt,
+		status: LAUNCH_AGENT[state],
+		...(d.model ? { model: d.model } : {}),
+		...(d.thinking ? { thinking: d.thinking } : {}),
+		tool: running && live ? progressTool(live, now) : null,
+		...(live ? { stats: progressStats(live, running) } : {}),
+		expanded: b.expanded,
+		body: facts,
+		nested: childAgentNodes(d.thread, now, b.expanded),
+		on: FOLD_LOCAL,
+	});
+	const badges = [...(d.scratch ? [{ text: "scratch" }] : []), ...(d.readOnly ? [{ text: "read-only" }] : [])];
+	const clock = !live ? {} : running ? { age: Math.max(0, live.durationMs) } : state === "running" ? {} : { took: live.durationMs };
+	return threadTool({ role: "omp.cloud.launch", thread: d.thread, target: name, status: LAUNCH_STATUS[state], meta: [], badges, ...(state === "error" ? { tone: "error" as const } : {}), ...clock }, b, agent);
+}
+
+/** A finished turn's numbers as its agent's stats strip. */
+function turnAgentStats(s: TurnStats): NonNullable<CloudAgentView["stats"]> {
+	return {
+		...(s.tools ? { tools: s.tools } : {}),
+		...(s.requests ? { requests: s.requests } : {}),
+		...(s.tokens ? { tokens: s.tokens } : {}),
+		...contextStats(s.context?.tokens, s.context?.window),
+		...(s.cost > 0 ? { cost: s.cost } : {}),
+		...(s.ms === undefined ? {} : { took: s.ms }),
+	};
+}
+
+/** What a done turn left, as omp's task card lists a subagent's artifacts: the branch at its head, the push, the pull request and the changes. */
+function turnArtifacts(d: TurnCard): UiNode | undefined {
+	return kv(
+		[
+			["Branch", [span(d.head ? `${d.branch} @ ${d.head.slice(0, 8)}` : d.branch, "mono")]],
+			["Pushed", d.pushed ? [span(d.pushRef || "yes", "success")] : d.pushError ? undefined : [span("no", "muted")]],
+			["Push error", d.pushed || !d.pushError ? undefined : [span(clip(d.pushError, 120), "error")]],
+			["Pull request", d.prUrl ? [span(prLine(d.prUrl), "mono")] : undefined],
+			["Changes", [span(`+${d.insertions}`, "ins"), span(" "), span(`−${d.deletions}`, "del"), span(` · ${plural(d.filesChanged, "file")}`, "muted")]],
+		],
+		{ layout: "grid" },
+		"artifacts",
+	);
+}
+
+/**
+ * A finished turn: the agent's settled row (done or failed) under a `tool` head, the turn's numbers as its stats (a card of
+ * an older plugin has none: its head's facts carry `duration` as written), the reply (or the error), the artifacts and the
+ * events as its body.
+ */
+function turnNode(d: TurnCard, b: Build): UiNode {
+	const ok = d.state === "done";
+	const name = agentName(d, d.title);
+	const reply = !ok && d.error ? d.error : d.reply;
+	const events =
+		d.events.length === 0
+			? undefined
+			: node(
+					"section",
+					{ head: [span(`events (${d.events.length})`, "muted")], collapsible: true, collapsed: !b.expanded },
+					d.events.map(e => {
+						const label = lineLabel(e);
+						return text([...(label === undefined ? [] : [span(`${label}: `, "dim")]), span(e.text, "dim")], { wrap: "word" });
+					}),
+					"events",
+					FOLD_LOCAL,
+				);
+	const agent = agentNode({
+		name,
+		key: d.thread,
+		task: d.title || clip(d.name, 80),
+		status: ok ? "done" : "failed",
+		...(d.model ? { model: d.model } : {}),
+		...(d.stats ? { stats: turnAgentStats(d.stats) } : {}),
+		expanded: b.expanded,
+		body: compact([reply ? md(reply, { role: "omp.task.output", ...(ok ? {} : { tone: "error" as const }) }, "reply") : undefined, ok ? turnArtifacts(d) : undefined, events]),
+		on: FOLD_LOCAL,
+	});
+	const meta = [`turn ${d.turn}`, ok ? diffstat(d) : "", d.stats ? "" : d.duration, d.cost].filter(m => m !== "");
+	return threadTool({ role: "omp.cloud.turn", thread: d.thread, target: name, status: ok ? "done" : "error", meta, ...(ok ? {} : { tone: "error" as const }), ...(d.stats?.ms === undefined ? {} : { took: d.stats.ms }) }, b, agent);
+}
+
+/**
+ * A question as a card that reads as its agent's: the asking agent's row first (idle, badged `needs you` while it waits),
+ * then the question, its options listed the way omp's ask dialog lists them (`omp.ask.option` / `omp.ask.check` items,
  * the recommended one badged): a click on an option of a single-choice question answers it, and the item's key is the act
  * string ({@link actString}) that click runs. Free text and multi-choice answers stay on the bar's button.
  * Once the ledger holds an outcome ({@link QUESTIONS}) the card settles the way omp's own ask record does: the status chip
@@ -1257,8 +1357,18 @@ function turnNode(d: TurnCard, b: Build): UiNode {
 function questionNode(d: QuestionCard, b: Build): UiNode {
 	const question = `${d.turn}:${d.questionId}`;
 	const outcome = QUESTIONS.get(d.thread, d.turn, d.questionId);
-	const { title, note } = cardHead(d);
-	const children: UiNode[] = [];
+	const name = agentName(d);
+	const children: UiNode[] = [
+		agentNode({
+			name,
+			key: d.thread,
+			...(d.name === name ? {} : { task: clip(d.name, 80) }),
+			status: "idle",
+			badges: outcome ? [] : [{ text: "needs you", tone: "warning" }],
+			expanded: false,
+			on: FOLD_LOCAL,
+		}),
+	];
 	if (d.header) children.push(text([span(d.header, "muted")], { wrap: "word" }, "header"));
 	children.push(md(d.text, { role: "omp.ask.question" }, "question"));
 	if (d.options.length > 0) {
@@ -1295,7 +1405,7 @@ function questionNode(d: QuestionCard, b: Build): UiNode {
 			role: "omp.cloud.question",
 			tone: outcome ? "neutral" : "warning",
 			status: outcome ? OUTCOME_STATUS[outcome.state] : "pending",
-			head: [...(outcome ? lead(b, OUTCOME_ICON[outcome.state], "muted") : lead(b, "?", "warning")), span(title, "strong"), outcome ? span(` · turn ${d.turn} asked`, "muted") : span(` · turn ${d.turn} asks${d.remaining > 1 ? ` (${d.remaining} questions)` : ""}`, "warning"), ...(note ? [span(`: ${note}`, "muted")] : [])],
+			head: [...(outcome ? lead(b, OUTCOME_ICON[outcome.state], "muted") : lead(b, "?", "warning")), span("Question", "strong"), outcome ? span(` · turn ${d.turn} · ${outcome.state}`, "muted") : span(` · turn ${d.turn}${d.remaining > 1 ? ` · ${d.remaining} questions` : ""}`, "warning")],
 		},
 		children,
 		"card",
@@ -1318,8 +1428,13 @@ function updateNode(d: UpdateCard, b: Build): UiNode {
 	);
 }
 
-/** What a thread card follows besides its own details, as one string a change of which shows: a question's outcome, a hand-off's state, and the agent id the thread has. Reading it follows both ledgers. */
+/**
+ * What a thread card follows besides its own details, as one string a change of which shows: a question's outcome, a
+ * hand-off's state and what the session's job of its thread reports ({@link LIVE_AGENTS}), and the agent id the thread
+ * has. Reading it follows the ledgers.
+ */
 function threadSignature(d: ThreadCard): string {
+	LIVE_AGENTS.version();
 	QUESTIONS.version();
 	AGENT_IDS.version();
 	if (d.kind === "update") return "";
@@ -1329,7 +1444,7 @@ function threadSignature(d: ThreadCard): string {
 			return `${JSON.stringify(QUESTIONS.get(d.thread, d.turn, d.questionId) ?? null)}|${agent}`;
 		case "launch": {
 			const { state, turn } = launchState(d);
-			return `${state}:${turn}|${agent}`;
+			return `${state}:${turn}|${agent}|${JSON.stringify([LIVE_AGENTS.progress(d.thread) ?? null, LIVE_AGENTS.children(d.thread)])}`;
 		}
 		case "turn":
 			return agent;

@@ -432,7 +432,8 @@ describe("HubComponent following the selected thread", () => {
 			event(3, { kind: "usage", text: JSON.stringify({ input: 5 }) }),
 			event(4, { kind: "tool_end", text: JSON.stringify({ id: "c1", tool: "bash", ok: true, ms: 1200 }) }),
 		);
-		await until(() => shown(hub).includes("✓"));
+		// The agent row of a settled thread carries its own ✓: wait for the tool's line.
+		await until(() => shown(hub).includes("bash: bun test · ✓"));
 		expect(rows(hub).filter(l => l.includes("bash: "))).toHaveLength(1);
 		expect(rowOf(hub, "bash: ")).toContain("bash: bun test · ✓ · 1s");
 		expect(shown(hub)).not.toContain("usage");
@@ -524,10 +525,14 @@ describe("HubComponent as nodes", () => {
 		expect(first.value.map(s => s.t).join("")).toContain("question");
 	});
 
-	test("the selected thread is drawn as omp's job tile, with its question, options and latest reply", async () => {
+	test("the selected thread is drawn as omp draws a subagent, expanded, with its facts, question, options and latest reply as its body", async () => {
 		const { hub } = await make(threads);
 		const root = tree(hub.view);
-		expect(roles(root)).toEqual(expect.arrayContaining(["omp.job.tiles", "omp.job.tile", "omp.cloud.detail", "omp.cloud.ask", "omp.cloud.latest"]));
+		expect(roles(root)).toEqual(expect.arrayContaining(["omp.cloud.detail", "omp.cloud.facts", "omp.cloud.ask", "omp.cloud.latest"]));
+		const agent = walk(byRole(root, "omp.cloud.detail") ?? root).find(n => n.k === "agent");
+		expect(agent?.key).toBe(A);
+		expect(agent?.p).toMatchObject({ agent: "cloud", collapsed: false });
+		expect(walk(agent ?? root).some(n => n.p?.role === "omp.cloud.ask")).toBe(true);
 		const text = JSON.stringify(root);
 		expect(text).toContain("? DB: Which database? (+1 more)");
 		expect(text).toContain("(•) postgres");

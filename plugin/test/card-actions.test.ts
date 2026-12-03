@@ -275,12 +275,12 @@ describe("answers", () => {
 });
 
 describe("the other buttons run their verbs", () => {
-	test("Show posts the same card /cloud show posts", async () => {
+	test("Show posts the same card /cloud show posts: the latest finished turn's card", async () => {
 		const r = await setup();
 		await press(r, { kind: "show" }, () => r.pi.sent.length === 1);
-		const card = r.pi.sent[0]?.message.details as { kind: string; title: string };
-		expect(card.kind).toBe("notice");
-		expect(card.title).toStartWith(`Fix greeting bug · ${ID}`);
+		const card = r.pi.sent[0]?.message.details as { kind: string; thread: string };
+		expect(card.kind).toBe("turn");
+		expect(card.thread).toBe(ID);
 	});
 
 	test("Stop stops the thread and reports it as /cloud stop does", async () => {

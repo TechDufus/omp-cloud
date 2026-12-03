@@ -21,6 +21,7 @@ Editors that host Agent Client Protocol agents can run cloud agents: `omp-cloud 
 ### Changed
 
 - **The release binary is about 30 MB larger.** It now carries the code that hands a workspace off, for `omp-cloud acp`. Nothing changes for the service.
+- **Cloud agents look like omp's own subagents.** The hand-off and result cards, the `cloud` tool's cards and the hub draw each thread as omp draws a native subagent: the model with its thinking level, the call it is making now with its intent and a running clock, its tools, requests, tokens, context, cost and run time, badges such as `needs you`, `read-only` and `PR #n`, the task on hover, and the subagents it started nested under it. They follow the running turn live, in Tern and in a plain terminal; the Respond, Pull, Resume and Show buttons stay under each card.
 
 ### Fixed
 

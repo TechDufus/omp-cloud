@@ -8,7 +8,6 @@ import type { JobWidgetBarsBlock, JobWidgetBlock, JobWidgetGridBlock, JobWidgetH
 import { isRecord } from "./guards";
 import { clip, formatCost, formatDuration, formatTokens } from "./format";
 import type { PendingQuestion, ThreadActivity, ThreadLatest, ThreadSummary, ThreadTurn, TurnState } from "./types";
-import type { JobTile } from "./job-tiles";
 
 type TspTone = JobWidgetGridBlock["items"][number]["tone"];
 
@@ -324,28 +323,5 @@ export function cloudJobLiveWidget(thread: CloudJobLiveThread, now: number, stag
 		blocks,
 		state: "live",
 		updatedAt: now,
-	};
-}
-
-/**
- * The thread as a task tile: the job id as its title, running while a turn runs (its clock counts from the last
- * activity), completed with the time it worked once idle (an archived thread reads `archived` in its stage), failed
- * when it failed.
- */
-export function cloudJobTile(thread: CloudJobThread, now: number): JobTile {
-	const running = thread.phase === "starting" || thread.phase === "working" || thread.phase === "waiting";
-	const since = now - Date.parse(thread.lastActivityAt);
-	const worked = thread.metrics?.workMs;
-	const durationMs = running ? (Number.isFinite(since) ? Math.max(0, since) : undefined) : worked && worked > 0 ? worked : undefined;
-	const widget = cloudJobWidget(thread, now);
-	return {
-		id: cloudJobId(thread),
-		type: "task",
-		status: running ? "running" : thread.phase === "failed" || thread.latest?.state === "failed" ? "failed" : thread.latest?.state === "cancelled" ? "cancelled" : "completed",
-		label: thread.name || thread.title || thread.id,
-		live: running,
-		stage: cloudJobStage(thread),
-		...(durationMs === undefined ? {} : { durationMs }),
-		...(widget ? { widget } : {}),
 	};
 }

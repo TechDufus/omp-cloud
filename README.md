@@ -32,7 +32,7 @@ No Kubernetes, no SaaS: one HTTP service, a [vibemon](https://github.com/stencil
 - **Hand off.** The repo state, uncommitted changes included, and the conversation go to an agent in its own microVM, on the same omp binary you run.
 - **It asks, you answer.** The agent's `ask` questions come back as omp cards and as a "needs attention" entry in your terminal's tray, and wait for you. (An agent the model starts through the `cloud` tool works like a `task` subagent instead: it has no `ask` and its final message is its result.)
 - **Sleeps with its processes intact.** A VM pauses after idle and resumes on the next message; after 7 days idle (the default) it is archived and restored from its last result.
-- **Looks like omp's own jobs, and works like omp's agents.** Job tiles with step dots and a live output tail, the jobs pill, `/jobs` and `proc://`; `agent://<id>` and `history://<id>` read a cloud agent's reply and conversation, `write agent://<id>` messages it (and it can write back), and a thread the model started delivers its result as omp's own async-result, a `<task-result>` like a `task` subagent's. `omp stats` counts its spend with yours.
+- **Looks like omp's own subagents, and works like them.** Each thread is drawn as omp draws a subagent (model, the call in flight, stats, the subagents it started nested under it), with the jobs pill, `/jobs` and `proc://`; `agent://<id>` and `history://<id>` read a cloud agent's reply and conversation, `write agent://<id>` messages it (and it can write back), and a thread the model started delivers its result as omp's own async-result, a `<task-result>` like a `task` subagent's. `omp stats` counts its spend with yours.
 - **A dashboard.** Threads by repository, per-thread context and cost, spend, VMs, devices and settings, in light and dark.
 - **Yours, and locked down.** A loopback API listener plus a pinned-TLS remote listener, a per-thread gateway client token, a push policy, an egress allow-list and spend caps.
 
@@ -40,7 +40,7 @@ No Kubernetes, no SaaS: one HTTP service, a [vibemon](https://github.com/stencil
 
 ### In omp
 
-`/cloud list` draws each thread as the same job tile omp draws for its own background work: name, what the agent is doing, context use with its trend, a per-turn chart and cost. A question lands as a card that lists its options and opens omp's own ask dialog. Details: [commands](docs/commands.md) and [cloud agents as omp jobs](docs/jobs.md).
+`/cloud list` draws each thread as the same row omp draws for its own subagents: name, task, status, model, the call it is making, tokens, context, cost and run time. A question lands as a card that lists its options and opens omp's own ask dialog. Details: [commands](docs/commands.md) and [cloud agents as omp jobs](docs/jobs.md).
 
 <p align="center">
   <picture>

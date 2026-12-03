@@ -53,7 +53,7 @@ When the settings cannot be read, one `agents: not reported (<code>)` line repla
 
 ## Native views
 
-In Tern the tool's calls and results draw natively instead of as text: `wait` and `status` as job tiles under omp's own wait head (`waiting on N of M jobs`, `M jobs settled`, counts of done, failed and cancelled), `list` as tiles in a section per repository, and the other ops as key-value, text, code and diff blocks. A call's partial view is replaced by its result view. A terminal UI and the model see the text result.
+In Tern the tool's calls and results draw natively instead of as text: every op that names threads (`delegate`, `wait`, `status`, `list`, `send`, `stop`, `pull`, …) as one of omp's subagent rows per thread, as omp's own Task card lists its agents (`wait` and `status` under omp's wait head, `waiting on N of M jobs`, `M jobs settled`, counts of done, failed and cancelled; `list` in a section per repository), live while a turn the session follows runs, and the other ops as key-value, text, code and diff blocks. A call's partial view is replaced by its result view. A terminal UI and the model see the text result.
 
 ## Scratch threads
 

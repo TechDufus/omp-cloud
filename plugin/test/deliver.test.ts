@@ -171,6 +171,16 @@ describe("delivery by origin", () => {
 		expect(without?.kind === "turn" && without.prUrl).toBe("");
 	});
 
+	test("the turn card carries the turn's numbers for its agent's stats: tokens without cache reads, the context at its end and its run time", () => {
+		const { pi, host, d } = setup("user", true);
+		const usage = { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 50_000, cacheWriteTokens: 300, cost: 0.42 };
+		d.turn(host.host, thread(), done({ usage, requests: 3, tools: 7, context: { tokens: 19_000, window: 200_000 } }), []);
+		d.turn(host.host, thread(), done({ usage: null, startedAt: "", queuedAt: "", context: null }), []);
+		const [full, bare] = pi.sent.map(m => m.message.details as CardDetails);
+		expect(full?.kind === "turn" && full.stats).toEqual({ requests: 3, tools: 7, tokens: 1500, cost: 0.42, context: { tokens: 19_000, window: 200_000 }, ms: 252_000 });
+		expect(bare?.kind === "turn" && bare.stats).toEqual({ requests: 0, tools: 0, tokens: 0, cost: 0 });
+	});
+
 	test("a failed turn carries its error", () => {
 		const { pi, host, d } = setup("user", true);
 		d.turn(host.host, thread(), done({ state: "failed", error: "stopped by owner", reply: "" }), []);
@@ -260,6 +270,12 @@ describe("launchCard", () => {
 	test("carries the base commit of a delta handoff", () => {
 		const card = launchCard({ origin: "user", thread: ID, name: "", prompt: "p", summary: summary({ base: "1a2b3c4d" }), warnings: [] });
 		expect(card.base).toBe("1a2b3c4d");
+	});
+
+	test("marks a read-only handoff, and only that one", () => {
+		const card = (readOnly: boolean) => launchCard({ origin: "tool", thread: ID, name: "", prompt: "p", summary: summary({ readOnly }), warnings: [] });
+		expect(card(true).readOnly).toBe(true);
+		expect(card(false)).not.toHaveProperty("readOnly");
 	});
 
 	test("a scratch thread's card says nothing of this machine shipped, to the model and in plain lines", () => {

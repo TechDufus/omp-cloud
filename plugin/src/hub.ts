@@ -11,7 +11,9 @@ import { nativeRendering, signal, type KeyEvent } from "@oh-my-pi/pi-tui";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { fullAccess } from "./access";
-import { COUNT_BADGES, hoverRows, inventoryThread, nativeTile, patternProviders } from "./cards";
+import { agentNode, threadAgentView } from "./agent-node";
+import { AGENT_IDS, COUNT_BADGES, hoverRows, inventoryThread, patternProviders } from "./cards";
+import { cloudJobId } from "./cloud-job";
 import { shortName } from "./commands";
 import { eventLines, lineLabel } from "./event-lines";
 import { follow, LIFECYCLE_KINDS, type EventSource, type Follower, type FollowOptions } from "./events";
@@ -143,7 +145,7 @@ export class HubComponent {
 	#closed = false;
 	/** Bumped whenever what the hub draws changes: the view's one region rebuilds then. */
 	readonly #revision = signal(0);
-	/** The cloud's summary, the threads as selectable items, the selected thread's tile and detail, and the actions, in a sheet headed `☁ omp-cloud`. */
+	/** The cloud's summary, the threads as selectable items, the selected thread as an agent row with its detail, and the actions, in a sheet headed `☁ omp-cloud`. */
 	readonly view: UiNode;
 
 	constructor(deps: HubDeps) {
@@ -418,11 +420,10 @@ export class HubComponent {
 		return col([...rows, fitted, actions], HUB_PROPS);
 	}
 
-	/** The selected thread as its job tile, its facts, its question, and its latest turn. */
+	/** The selected thread as omp draws a subagent, expanded: its facts, its question and its latest turn are the row's body. */
 	#detailOf(t: ThreadSummary, now: number): UiNode {
-		const card = inventoryThread(t);
 		const repo = repoLabel({ remoteURL: t.repo.remoteURL, name: t.repo.name, workspace: t.workspace });
-		const parts: UiNode[] = [row([nativeTile(card, repo, now, true)], { role: "omp.job.tiles", gap: "none", wrap: true }), node("kv", { items: hoverRows(card, repo, now), layout: "grid" })];
+		const parts: UiNode[] = [node("kv", { items: hoverRows(inventoryThread(t), repo, now), layout: "grid" })];
 		const d = this.#detail?.id === t.id ? this.#detail : undefined;
 		if (d) {
 			if (d.error) parts.push(text([span(`! ${clip(d.error, 300)}`, "error")], { wrap: "word" }));
@@ -452,7 +453,8 @@ export class HubComponent {
 				);
 			}
 		}
-		return col(parts, { role: "omp.cloud.detail", gap: "sm" }, `detail-${t.id}`);
+		const body = col(parts, { role: "omp.cloud.facts", gap: "sm" }, "facts");
+		return col(() => agentNode(threadAgentView(t, { name: AGENT_IDS.get(t.id) ?? cloudJobId(t), now, expanded: true, body })), { role: "omp.cloud.detail" }, `detail-${t.id}`);
 	}
 
 	/** The keys: the list's own (not a button: nothing to click) and the actions as buttons; the thread's are left out with no thread, Update only when the owner can install one. */
