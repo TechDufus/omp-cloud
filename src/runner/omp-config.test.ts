@@ -49,7 +49,7 @@ defaultThinkingLevel: high
 theme: dark
 `;
 	const OPEN: OverlayPolicy = { bashPatterns: [], toolApproval: {}, fetch: true, webSearch: true, browser: true, readOnly: false };
-	const base = { model: "anthropic/claude-x", thinking: "", configYamls: [user], routable: ["anthropic", "openai", "fake"], policy: OPEN, maskSecrets: false, ask: true };
+	const base = { model: "anthropic/claude-x", thinking: "", configYamls: [user], routable: ["anthropic", "openai", "fake"], policy: OPEN, maskSecrets: false, subagent: false };
 
 	test("keeps roles whose provider is routable and replaces every other role with the thread's model", () => {
 		expect(roles(overlayConfigYaml(base))).toEqual({
@@ -66,9 +66,13 @@ theme: dark
 		expect(parse(overlayConfigYaml(base)).modelRoles).toMatchObject({ default: "anthropic/claude-x" });
 	});
 
-	test("ask off writes ask.enabled false; ask on leaves the tool's switch alone", () => {
-		expect(parse(overlayConfigYaml({ ...base, ask: false })).ask).toEqual({ enabled: false, timeout: 0 });
-		expect(parse(overlayConfigYaml(base)).ask).toEqual({ timeout: 0 });
+	test("a subagent gets no ask tool and no advisor; any other thread keeps the user's switches", () => {
+		const sub = parse(overlayConfigYaml({ ...base, subagent: true }));
+		expect(sub.ask).toEqual({ enabled: false, timeout: 0 });
+		expect(sub.advisor).toEqual({ enabled: false });
+		const main = parse(overlayConfigYaml(base));
+		expect(main.ask).toEqual({ timeout: 0 });
+		expect(main.advisor).toBeUndefined();
 	});
 
 	test("without a user config the only role is default", () => {

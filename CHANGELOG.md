@@ -26,6 +26,8 @@ Editors that host Agent Client Protocol agents can run cloud agents: `omp-cloud 
 ### Fixed
 
 - **The plugin loads in omp 19.3.** It failed at startup with `omp-cloud could not load in omp 19.3.0 (… imports "@oh-my-pi/pi-tui/native/describe", which omp no longer provides …)`. Cards, the `/cloud` hub, the pairing view, the live widget, cloud job tiles and the `cloud` tool's cards are now drawn with omp's new UI, in Tern and in a plain terminal.
+- **An agent the model starts returns its own result again when the owner's omp runs an advisor.** With `advisor.enabled` in the shipped omp settings, the advisor's review arrived after the agent's final message and woke it, so the result the model got was the agent's answer to the review (such as `Nothing more to change: …`). Cloud agents the model starts now run without an advisor, as omp's own subagents do; threads you start with `/cloud` keep your setting.
+- **A delegated agent's row names its task.** The `cloud` tool's delegate card showed the first heading of a task written in sections, such as `# Target`; it now shows the thread's name.
 
 ## 0.9.1 (2026-11-16)
 
