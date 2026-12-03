@@ -303,7 +303,8 @@ export function threadAgentView(t: AgentThread, o: { name: string; now: number; 
 	LIVE_AGENTS.version();
 	const live = LIVE_AGENTS.progress(t.id);
 	const running = live?.status === "running" && (t.phase === "working" || t.phase === "starting");
-	const heading = threadHeading(t, 80);
+	// A title the service took from the task's first line may be a Markdown heading (`# Goal`): the row shows its text.
+	const heading = threadHeading(t, 80).replace(/^#{1,6}\s+/, "");
 	const stage = running && live?.stage ? live.stage : "";
 	return {
 		name: o.name,

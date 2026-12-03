@@ -130,8 +130,12 @@ export function overlayConfigYaml(input: {
 	routable: string[];
 	policy: OverlayPolicy;
 	maskSecrets: boolean;
-	/** false turns omp's `ask` tool off: a thread the model started runs as a subagent. */
-	ask: boolean;
+	/**
+	 * A thread the model started runs as a subagent, as omp's own `task` agents do: no `ask` tool, and no advisor (omp runs
+	 * one on a subagent only when `task.agentAdvisor` opts it in). An advisor's late review wakes the agent after its final
+	 * message, and its answer to the review would then stand in for the result.
+	 */
+	subagent: boolean;
 }): string {
 	const merged: Record<string, unknown> = {};
 	for (const configYaml of input.configYamls) Object.assign(merged, fileRoles(configYaml));
@@ -148,7 +152,8 @@ export function overlayConfigYaml(input: {
 
 	const overlay: Record<string, unknown> = { modelRoles: roles };
 	if (input.thinking !== "") overlay.defaultThinkingLevel = input.thinking;
-	overlay.ask = input.ask ? { timeout: 0 } : { enabled: false, timeout: 0 };
+	overlay.ask = input.subagent ? { enabled: false, timeout: 0 } : { timeout: 0 };
+	if (input.subagent) overlay.advisor = { enabled: false };
 	// `bash.patterns` deny rules and `tools.approval` deny entries still block a call under yolo; a `prompt` entry still asks (the runner relays it).
 	overlay.tools = Object.keys(toolApproval).length > 0 ? { approvalMode: "yolo", approval: toolApproval } : { approvalMode: "yolo" };
 	// Under yolo omp returns a bash pattern's own `allow` before `tools.approval`, so a shipped allow rule would run

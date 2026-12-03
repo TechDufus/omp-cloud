@@ -1911,7 +1911,8 @@ describe("views of a result", () => {
 		expect(headText(delegated)).toBe("Cloud delegate 1 started, 1 failed");
 		expect(toneOf(delegated)).toBe("warning");
 		const rowsOf = (view: View): Tree[] => viewNodes(view).filter(n => n.k === "agent");
-		expect(rowsOf(delegated).map(a => a.p)).toEqual([expect.objectContaining({ name: "AddGreet", task: "a", status: "pending", model: "anthropic/claude-sonnet-5-5", badges: [{ text: "read-only" }] })]);
+		// The task line is the thread's name; the task as written is the row's hover card.
+		expect(rowsOf(delegated).map(a => a.p)).toEqual([expect.objectContaining({ name: "AddGreet", task: "Add Greet", status: "pending", model: "anthropic/claude-sonnet-5-5", badges: [{ text: "read-only" }], hovercard: { k: "md", p: { role: "omp.task.assignment", text: "a" } } })]);
 		expect(viewRoles(delegated)).toContain("omp.task.assignment");
 		expect(JSON.stringify(delegated.c)).toContain("task 2: invalid: bad ref");
 		expect(JSON.stringify(delegated.c)).toContain("model x is not available");

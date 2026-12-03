@@ -254,7 +254,7 @@ export async function provisionVm(sandbox: Sandbox, input: ProvisionInput): Prom
 				routable,
 				policy: input.policy,
 				maskSecrets,
-				ask: thread.origin !== "tool",
+				subagent: thread.origin === "tool",
 			}),
 		);
 		await sandbox.files.write(
