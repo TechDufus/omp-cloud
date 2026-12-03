@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
-import { cloudJobId, cloudJobLiveWidget, cloudJobStage, cloudJobTile, cloudJobWidget, toolCall, toolLabel } from "../src/cloud-job";
+import { cloudJobId, cloudJobLiveWidget, cloudJobStage, cloudJobWidget, toolCall, toolLabel } from "../src/cloud-job";
 import { metrics, pending, summary, turn } from "./builders";
 
 const NOW = Date.parse("2026-10-19T10:00:00Z");
@@ -184,46 +184,14 @@ describe("cloudJobWidget", () => {
 	});
 });
 
-describe("cloudJobTile", () => {
-	test("a running thread is a live running task with a clock from its last activity", () => {
-		const tile = cloudJobTile(thread({ phase: "working", lastActivityAt: "2026-10-19T09:58:00Z", activity: { kind: "tool", text: "bash: ls", at: "" } }), NOW);
-		expect(tile).toMatchObject({ id: "FixLoginRedirect", type: "task", status: "running", live: true, label: "Fix login redirect", durationMs: 120_000, stage: "» bash: ls" });
-		expect(tile.widget?.stage).toBe("» bash: ls");
-		for (const phase of ["starting", "waiting"] as const) expect(cloudJobTile(thread({ phase }), NOW)).toMatchObject({ status: "running", live: true });
-	});
-
-	test("an idle thread is completed and frozen at the time it worked; a failed one failed", () => {
-		expect(cloudJobTile(thread(), NOW)).toMatchObject({ status: "completed", live: false, durationMs: 252_000 });
-		expect(cloudJobTile(thread({ phase: "failed", error: "boom" }), NOW)).toMatchObject({ status: "failed", live: false, stage: "boom", durationMs: 252_000 });
-	});
-
-	test("an archived thread is completed and its stage reads archived", () => {
-		const tile = cloudJobTile(thread({ archivedAt: "2026-10-18T10:00:00Z" }), NOW);
-		expect(tile.status).toBe("completed");
-		expect(tile.stage).toStartWith("archived ");
-	});
-
-	test("an idle thread whose latest turn failed is a failed tile with the error as its stage; a cancelled one is cancelled", () => {
+describe("cloudJobStage", () => {
+	test("an idle thread whose latest turn failed has the error as its stage, then the thread's error, then a bare word; a cancelled one reads cancelled; an archived one the archive note", () => {
 		const latest = { id: 3, state: "failed" as const, title: "", reply: "", error: "spend cap reached", completedAt: "" };
 		expect(cloudJobStage(thread({ phase: "idle", latest }))).toBe("spend cap reached");
-		expect(cloudJobTile(thread({ phase: "idle", latest }), NOW)).toMatchObject({ status: "failed", live: false, stage: "spend cap reached", durationMs: 252_000 });
-		// Without the turn's own error the thread's stands in, then a bare word.
 		expect(cloudJobStage(thread({ phase: "idle", error: "vm lost", latest: { ...latest, error: "" } }))).toBe("vm lost");
 		expect(cloudJobStage(thread({ phase: "idle", latest: { ...latest, error: "" } }))).toBe("failed");
-		const cancelled = cloudJobTile(thread({ phase: "idle", latest: { ...latest, state: "cancelled", error: "" } }), NOW);
-		expect(cancelled).toMatchObject({ status: "cancelled", stage: "cancelled" });
-		// A done latest turn is a completed tile; a failed one that is archived keeps the archive note as its stage.
-		expect(cloudJobTile(thread({ phase: "idle", latest: { ...latest, state: "done", error: "" } }), NOW).status).toBe("completed");
-		const parked = cloudJobTile(thread({ phase: "idle", latest, archivedAt: "2026-10-18T10:00:00Z" }), NOW);
-		expect(parked.status).toBe("failed");
-		expect(parked.stage).toStartWith("archived ");
-	});
-
-	test("without a name the id comes from the title and the label is the title; without metrics there is no widget or clock", () => {
-		const tile = cloudJobTile(thread({ name: "", metrics: null }), NOW);
-		expect(tile).toMatchObject({ id: "FixTheLoginRedirectLoop", label: "Fix the login redirect loop", stage: "Fix the login redirect loop" });
-		expect(tile.widget).toBeUndefined();
-		expect(tile.durationMs).toBeUndefined();
+		expect(cloudJobStage(thread({ phase: "idle", latest: { ...latest, state: "cancelled", error: "" } }))).toBe("cancelled");
+		expect(cloudJobStage(thread({ phase: "idle", latest, archivedAt: "2026-10-18T10:00:00Z" }))).toStartWith("archived ");
 	});
 });
 

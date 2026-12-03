@@ -699,6 +699,17 @@ export class Cloud implements CardActions, ToolCloud {
 		ctx.ui.notify(`☁ stopped ${this.#tag(thread)}: running ${r.stoppedRunning ? "yes" : "no"}, cancelled ${r.cancelled}`, "info");
 	}
 
+	/**
+	 * `/cloud show` and the Show button: a thread whose latest turn finished, with no question waiting and no failure of its own,
+	 * gets the turn's card (the agent row omp draws for its own subagents, with its buttons), as the hub's Open posts it; any
+	 * other (no finished turn yet, a question waiting, the thread itself failed) gets the thread's summary card.
+	 */
+	#showThread(ctx: Host, t: ThreadDetail): void {
+		const latest = [...t.turns].reverse().find(x => x.state === "done" || x.state === "failed");
+		if (latest && !t.question && t.phase !== "failed") this.#deliver.open(ctx, t, latest);
+		else this.#deliver.post(ctx, showCard(t));
+	}
+
 	async #run(cmd: Command, ctx: CommandHost, s: Session): Promise<void> {
 		switch (cmd.kind) {
 			case "error":
@@ -708,11 +719,11 @@ export class Cloud implements CardActions, ToolCloud {
 				return this.#inventory(ctx, s);
 			case "show":
 				this.#inbox.read(cmd.thread);
-				this.#deliver.post(ctx, showCard(await s.client.thread(cmd.thread)));
+				this.#showThread(ctx, await s.client.thread(cmd.thread));
 				return;
 			case "watch": {
 				const idle = await this.#getWatcher(ctx, s).watch(cmd.thread);
-				if (idle) this.#deliver.post(ctx, showCard(idle));
+				if (idle) this.#showThread(ctx, idle);
 				return;
 			}
 			case "send":
@@ -1154,7 +1165,7 @@ export class Cloud implements CardActions, ToolCloud {
 					return await this.#pull(ctx, s, thread);
 				case "show":
 					this.#inbox.read(thread);
-					this.#deliver.post(ctx, showCard(await s.client.thread(thread)));
+					this.#showThread(ctx, await s.client.thread(thread));
 					return;
 				case "stop":
 					return await this.#stop(ctx, s, thread);

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
+import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { computed, isUiNode, setNativeRenderingForTest, type UiEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -37,12 +38,13 @@ import {
 	type TurnCard,
 	updateCard,
 } from "../src/cards";
+import { LIVE_AGENTS } from "../src/agent-node";
 import { isRecord } from "../src/guards";
 import { normalizeRemote, repoKey, repoLabel } from "../src/repo-key";
 import type { Question, TurnState } from "../src/types";
 import { col, type TspSpan } from "../src/ui";
 import { event, metrics, pending, question as askedQuestion, summary, whoami } from "./builders";
-import { byRole, paint, tree, walk, type Tree } from "./ui-tree";
+import { paint, tree, walk, type Tree } from "./ui-tree";
 
 const ID = "aaaaaak3x9fa";
 
@@ -522,10 +524,11 @@ describe("the list card", () => {
 
 	const listOf = (d: InventoryCard): Tree => tree(nativeInventory(d));
 
-	function tilesOf(section: Tree | undefined): Tree[] {
-		const tiles = kids(section)[0];
-		if (tiles?.k !== "row") throw new Error("no tiles row");
-		return kids(tiles);
+	/** The agent rows of a repository's section. */
+	function agentsOf(section: Tree | undefined): Tree[] {
+		const agents = kids(section)[0];
+		if (agents?.p?.role !== "omp.cloud.agents") throw new Error("no agent rows");
+		return kids(agents).filter(n => n.k === "agent");
 	}
 
 	const used = metrics({
@@ -548,11 +551,14 @@ describe("the list card", () => {
 			NOW,
 		);
 
-	function tileOf(d: InventoryCard): Tree {
-		const [tile] = tilesOf(kids(listOf(d))[2]);
-		if (!tile) throw new Error("no tile");
-		return tile;
+	function rowOf(d: InventoryCard): Tree {
+		const [row] = agentsOf(kids(listOf(d))[2]);
+		if (!row) throw new Error("no agent row");
+		return row;
 	}
+
+	/** The facts in a row's folded body, by label. */
+	const detailsOf = (row: Tree): Record<string, string> => Object.fromEntries(itemsOf(walk(row).find(n => n.k === "kv")).map(i => [spansText(i.k), spansText(i.v)]));
 
 	test("lastActive is compact and static: now, minutes, hours, days, then a short date past a week", () => {
 		const ago = (ms: number) => new Date(NOW - ms).toISOString();
@@ -572,7 +578,7 @@ describe("the list card", () => {
 	describe("in Tern", () => {
 		const tern = () => setNativeRenderingForTest(true);
 
-		test("header, facts, then a section per repository holding a tile per thread", () => {
+		test("header, facts, then a section per repository holding an agent row per thread", () => {
 			tern();
 			const root = listOf(card());
 			expect(root.k).toBe("col");
@@ -604,45 +610,40 @@ describe("the list card", () => {
 			expect(other?.p).toMatchObject({ collapsible: true, collapsed: true });
 			expect(JSON.stringify(other?.p?.head)).toContain("org/other");
 			expect(JSON.stringify(other?.p?.head)).not.toContain("this repo");
-			expect(kids(current).map(n => n.k)).toEqual(["row", "col"]);
-			expect(kids(other).map(n => n.k)).toEqual(["row"]);
-			expect(tilesOf(current).map(n => n.key)).toEqual(["aaaaaak3x9fa", "bbbbbbq9w8e7"]);
+			expect(kids(current).map(n => n.k)).toEqual(["col", "col"]);
+			expect(kids(other).map(n => n.k)).toEqual(["col"]);
+			expect(agentsOf(current).map(n => n.key)).toEqual(["aaaaaak3x9fa", "bbbbbbq9w8e7"]);
 		});
 
-		test("each repository holds omp's job tiles, a tile per thread keyed by its id, toned by its state", () => {
+		test("each repository holds omp's agent rows, one per thread keyed by its id: named by its job id, with its heading, status, model and badges", () => {
 			tern();
 			const [, , current, other] = kids(listOf(card()));
-			expect(kids(current)[0]?.p).toMatchObject({ role: "omp.job.tiles", wrap: true });
-			const [waiting, pushed] = tilesOf(current);
-			const [starting] = tilesOf(other);
-			for (const t of [waiting, pushed, starting]) {
-				expect(t?.k).toBe("col");
-				expect(t?.p?.role).toBe("omp.job.tile");
-			}
-			expect([waiting?.key, pushed?.key, starting?.key]).toEqual(["aaaaaak3x9fa", "bbbbbbq9w8e7", "cccccc000003"]);
-			// Running is accent, a finished thread success.
-			expect([waiting?.p?.tone, pushed?.p?.tone, starting?.p?.tone]).toEqual(["accent", "success", "accent"]);
-			// The title of a task tile is the job id: the title's words in CamelCase for a thread with no name.
-			expect(spansOf(byRole(waiting!, "omp.job.tile.title"))).toEqual([{ t: "AddGreet" }]);
+			const [waiting, pushed] = agentsOf(current);
+			const [starting] = agentsOf(other);
+			const rows = [waiting, pushed, starting];
+			expect(rows.map(r => [r?.key, r?.p?.agent, r?.p?.name, r?.p?.task])).toEqual([
+				["aaaaaak3x9fa", "cloud", "AddGreet", "Add Greet"],
+				["bbbbbbq9w8e7", "cloud", "FixFlake", "Fix flake"],
+				["cccccc000003", "cloud", "OtherWork", "Other work"],
+			]);
+			// A thread waiting on the user is idle and badged; one starting is pending; a fallback-model thread names no model.
+			expect(rows.map(r => r?.p?.status)).toEqual(["idle", "idle", "pending"]);
+			expect(rows.map(r => r?.p?.badges)).toEqual([[{ text: "needs you", tone: "warning" }], undefined, undefined]);
+			expect(rows.map(r => [r?.p?.model, r?.p?.thinking])).toEqual([
+				["anthropic/claude-sonnet-5-5", "thinkingHigh"],
+				["anthropic/claude-sonnet-5-5", "thinkingHigh"],
+				[undefined, undefined],
+			]);
+			// Every row starts folded, its details below the fold.
+			expect(rows.map(r => r?.p?.collapsed)).toEqual([true, true, true]);
 		});
 
-		test("a tile's body is the thread's stage when nothing is charted", () => {
+		test("a list card is history: a row's stats are the thread's metrics, run time included; none without metrics", () => {
 			tern();
-			const [, , current, other] = kids(listOf(card()));
-			const [waiting, pushed] = tilesOf(current);
-			const [starting] = tilesOf(other);
-			expect(spansOf(byRole(waiting!, "omp.job.tile.lead"))).toEqual([{ t: "? Which database should I use?" }]);
-			expect(spansOf(byRole(pushed!, "omp.job.tile.lead"))).toEqual([{ t: "Fix flake" }]);
-			expect(spansOf(byRole(starting!, "omp.job.tile.lead"))).toEqual([{ t: "starting" }]);
-		});
-
-		test("a list card is history: a running thread's clock stands at its age when listed, a finished one's at the time it worked; none without metrics", () => {
-			tern();
-			const [, , current] = kids(listOf(card()));
-			const clock = (t: Tree | undefined) => walk(byRole(t!, "omp.job.tile.head")!).find(n => n.k === "elapsed")?.p;
-			expect(clock(tilesOf(current)[0])).toEqual({ age: 5 * 60_000, stopped: 5 * 60_000, format: "short" });
-			expect(clock(tilesOf(current)[1])).toBeUndefined();
-			expect(clock(tileOf(one()))).toEqual({ age: 252_000, stopped: 252_000, format: "short" });
+			const row = rowOf(one());
+			expect(row.p?.stats).toMatchObject({ tools: 19, requests: 7, tokens: 19_000, context: 0.1, cost: 0.42, took: 252_000 });
+			expect(row.p?.tool).toBeNull();
+			expect(rowOf(one({ metrics: null })).p?.stats).toEqual({});
 		});
 
 		test("a waiting thread shows its question and how to answer it under its repository's tiles", () => {
@@ -662,71 +663,50 @@ describe("the list card", () => {
 			expect(bare.map(n => kids(n).map(c => spansOf(c)[0]?.t))).toEqual([["/cloud answer k3x9fa"]]);
 		});
 
-		test("a thread with metrics draws omp's figure, chart and stats; its name is the job id and the short id stays in the stats", () => {
+		test("a named thread's row goes by its name's job id and has the name as its task, the title leading its folded body", () => {
 			tern();
-			const tile = tileOf(one());
-			expect(spansOf(byRole(tile, "omp.job.tile.title"))).toEqual([{ t: "FixLoginRedirect" }]);
-			const figure = spansOf(byRole(tile, "omp.job.tile.figure"));
-			expect(figure.map(s => s.t).join("")).toBe("context 10% ▲ 5K");
-			const chart = byRole(tile, "omp.job.tile.chart");
-			if (chart?.k !== "chart") throw new Error("no chart");
-			// omp draws a spark block as columns.
-			expect(chart.p).toMatchObject({ kind: "bars", min: 0, max: 200_000 });
-			const series = chart.p?.series;
-			expect(Array.isArray(series) ? series.map(s => s.value) : undefined).toEqual([8_000, 15_000, 20_000]);
-			const stats = spansOf(byRole(tile, "omp.job.tile.stats"))
-				.map(s => s.t)
-				.join("");
-			expect(stats).toBe("cost $0.42 · tokens 19K · requests 7 · tools 19 · turns 3 · id k3x9fa");
-			// The stage is the quiet last line.
-			expect(spansOf(byRole(tile, "omp.job.tile.stage"))).toEqual([{ t: "Fix the login redirect loop", s: "dim" }]);
+			const row = rowOf(one());
+			expect([row.p?.name, row.p?.task]).toEqual(["FixLoginRedirect", "Fix login redirect"]);
+			expect(spanText(walk(row).find(n => n.k === "text"))).toBe("Fix the login redirect loop");
+			// The session's agent id for the thread wins.
+			AGENT_IDS.set("aaaaaak3x9fa", "Redirector");
+			expect(rowOf(one()).p?.name).toBe("Redirector");
+			AGENT_IDS.clear();
 		});
 
-		test("a service that sent no metrics: a tile with the stage as its body, no figure, chart or stats, and the card still renders", () => {
+		test("a service that sent no metrics: a row without stats, and the card still renders", () => {
 			tern();
-			const tile = tileOf(one({ metrics: null, activity: null }));
-			expect(kids(tile).map(n => n.p?.role)).toEqual(["omp.job.tile.head", "omp.job.tile.lead"]);
+			expect(rowOf(one({ metrics: null, activity: null })).p?.stats).toEqual({});
 			const badges = kids(kids(listOf(one({ metrics: null })))[0]).map(n => (n.k === "badge" ? n.p?.text : ""));
 			expect(badges.some(t => String(t).includes("listed"))).toBe(false);
 			expect(cardPlain(one({ metrics: null })).join("\n")).not.toMatch(/ctx|\$/);
 			expect(cardContent(one({ metrics: null }))).not.toMatch(/ctx|\$|listed cost/);
 		});
 
-		test("an archived thread is a completed tile whose stage says it is archived and how to restore it", () => {
+		test("an archived thread is parked and badged archived; its details say how to restore it", () => {
 			tern();
-			const tile = tileOf(one({ metrics: null, archivedAt: new Date(2026, 9, 8, 12).toISOString() }));
-			expect(tile.p?.tone).toBe("success");
-			expect(spansOf(byRole(tile, "omp.job.tile.lead"))).toEqual([{ t: "archived Oct 8 · the next message restores it" }]);
+			const row = rowOf(one({ metrics: null, archivedAt: new Date(2026, 9, 8, 12).toISOString() }));
+			expect([row.p?.status, row.p?.badges]).toEqual(["parked", [{ text: "archived", tone: "muted" }]]);
+			expect(detailsOf(row).state).toBe("archived Oct 8 · no VM, the next message restores it");
 		});
 
-		test("a running tool shows in a live thread's stage", () => {
+		test("a working thread runs; the session's job of it gives the call in flight", () => {
 			tern();
-			const tile = tileOf(one({ phase: "working", metrics: null, activity: { kind: "tool", text: "bash: bun test", at: "2026-10-19T09:59:00Z" } }));
-			expect(spansOf(byRole(tile, "omp.job.tile.lead"))).toEqual([{ t: "» bash: bun test" }]);
-		});
-
-		describe("the hover card of a tile", () => {
-			interface Prop {
-				k: string;
-				p?: Record<string, unknown>;
-				c?: Prop[];
+			const working = one({ phase: "working", metrics: null, activity: { kind: "tool", text: "bash: bun test", at: "2026-10-19T09:59:00Z" } });
+			expect([rowOf(working).p?.status, rowOf(working).p?.tool]).toEqual(["running", null]);
+			const progress: AgentProgress = { index: 0, id: "FixLoginRedirect", agent: "cloud", agentSource: "user", status: "running", task: "", recentTools: [], recentOutput: [], toolCount: 2, requests: 1, tokens: 900, cost: 0, durationMs: 4000, currentTool: "bash", currentToolIntent: "Running tests" };
+			LIVE_AGENTS.setProgress("aaaaaak3x9fa", progress);
+			try {
+				expect(rowOf(working).p?.tool).toMatchObject({ name: "bash", intent: "Running tests" });
+			} finally {
+				LIVE_AGENTS.clear();
 			}
-			const hovercardOf = (tile: Tree): Prop | undefined => (isRecord(tile.p?.hovercard) ? (tile.p.hovercard as unknown as Prop) : undefined);
-			const detailsOf = (tile: Tree) => {
-				const details = hovercardOf(tile)?.c?.at(-1);
-				if (details?.k !== "kv") throw new Error("no details");
-				const items = details.p?.items;
-				return Object.fromEntries((Array.isArray(items) ? items : []).map(i => [String(i.k), String(i.v)]));
-			};
+		});
 
-			test("holds omp's whole widget, then the details", () => {
+		describe("the folded body of a row", () => {
+			test("holds the thread's details", () => {
 				tern();
-				const tile = tileOf(one());
-				const hovercard = hovercardOf(tile);
-				expect(hovercard?.k).toBe("col");
-				expect(hovercard?.p).toMatchObject({ role: "omp.cloud.hovercard" });
-				expect(hovercard?.c?.map(n => n.p?.role)).toEqual(["omp.job.widget", undefined]);
-				expect(detailsOf(tile)).toEqual({
+				expect(detailsOf(rowOf(one()))).toEqual({
 					title: "Fix the login redirect loop",
 					id: "aaaaaak3x9fa",
 					repo: "org/app",
@@ -740,31 +720,23 @@ describe("the list card", () => {
 			test("names the branch, the changes and where it was pushed; a running thread has a VM; an archived one has none", () => {
 				tern();
 				const result = { branch: "omp-cloud/aaaaaak3x9fa", head: "0123456789", base: "main", filesChanged: 2, insertions: 31, deletions: 4, pushed: true, pushError: "", pushRef: "bots/x", updatedAt: "" };
-				expect(detailsOf(tileOf(one({ result })))).toMatchObject({ branch: "omp-cloud/aaaaaak3x9fa", changes: "+31 −4 · 2 files", pushed: "pushed to bots/x" });
-				expect(detailsOf(tileOf(one({ phase: "working" })))).toMatchObject({ state: "VM running" });
-				const archived = detailsOf(tileOf(one({ archivedAt: new Date(2026, 9, 8, 12).toISOString() })));
+				expect(detailsOf(rowOf(one({ result })))).toMatchObject({ branch: "omp-cloud/aaaaaak3x9fa", changes: "+31 −4 · 2 files", pushed: "pushed to bots/x" });
+				expect(detailsOf(rowOf(one({ phase: "working" })))).toMatchObject({ state: "VM running" });
+				const archived = detailsOf(rowOf(one({ archivedAt: new Date(2026, 9, 8, 12).toISOString() })));
 				expect(archived.state).toBe("archived Oct 8 · no VM, the next message restores it");
 				// A thread the cloud runs on its fallback model names none.
-				expect(detailsOf(tileOf(one({ model: "", thinking: "" })))).not.toHaveProperty("model");
+				expect(detailsOf(rowOf(one({ model: "", thinking: "" })))).not.toHaveProperty("model");
 			});
 
-			test("without metrics there is no widget, only the details", () => {
-				tern();
-				expect(hovercardOf(tileOf(one({ metrics: null })))?.c?.map(n => n.k)).toEqual(["kv"]);
-			});
-
-			test("a thread whose latest turn failed reads as failed in the tile and its hover card; a completed latest turn is not a failure", () => {
+			test("a thread whose latest turn failed reads as failed in its row and its details; a completed latest turn is not a failure", () => {
 				tern();
 				const latest = { id: 3, state: "failed" as const, title: "", reply: "", error: "spend cap reached", completedAt: "" };
-				const tile = tileOf(one({ latest }));
-				expect(tile.p?.tone).toBe("error");
-				expect(spansOf(byRole(tile, "omp.job.tile.stage"))).toEqual([{ t: "spend cap reached", s: "dim" }]);
-				const details = hovercardOf(tile)?.c?.at(-1);
-				const items = details?.p?.items;
-				expect(Array.isArray(items) ? items[0] : undefined).toMatchObject({ k: "failed", v: "spend cap reached" });
-				const fine = tileOf(one({ latest: { ...latest, state: "done", error: "" } }));
-				expect(fine.p?.tone).toBe("success");
-				expect(JSON.stringify(hovercardOf(fine))).not.toContain("failed");
+				const row = rowOf(one({ latest }));
+				expect(row.p?.status).toBe("failed");
+				expect(Object.entries(detailsOf(row))[0]).toEqual(["failed", "spend cap reached"]);
+				const fine = rowOf(one({ latest: { ...latest, state: "done", error: "" } }));
+				expect(fine.p?.status).toBe("done");
+				expect(JSON.stringify(fine)).not.toContain("failed");
 			});
 		});
 
@@ -806,20 +778,22 @@ describe("the list card", () => {
 	});
 
 	describe("in a terminal", () => {
-		test("each repository's threads show as omp's job tiles with the question or result under them, this repo marked, and the overflow footer", () => {
+		test("each repository's threads show as omp's agent rows with the question or result under them, this repo marked, and the overflow footer", () => {
 			const text = paint(nativeInventory(card({ extra: 40 })), 120).join("\n");
 			expect(text).toContain("☁ omp-cloud  ada");
 			expect(text).toContain("org/app · 30 threads  this repo");
-			expect(text).toContain("AddGreet");
-			expect(text).toContain("? Which database should I use?");
+			expect(text).toContain("AddGreet ⟦cloud⟧ [needs you] Add Greet");
+			expect(text).toContain("Which database should I use?");
 			expect(text).toContain("/cloud answer k3x9fa");
 			expect(text).toContain("omp-cloud/bbbbbbq9w8e7 · +31 −4");
 			expect(text).toContain("+13 more · /cloud");
 		});
 
-		test("the tiles stack, one under another: a terminal cannot wrap a row of them", () => {
+		test("the rows stack, each with what its folded body leads with under it: a terminal cannot unfold a row", () => {
 			const [, , current] = kids(listOf(card()));
-			expect(kids(current)[0]).toMatchObject({ k: "col", p: { role: "omp.job.tiles" } });
+			const rows = kids(current)[0];
+			expect(rows?.p?.role).toBe("omp.cloud.agents");
+			expect(kids(rows).map(n => (n.k === "agent" ? n.key : spanText(n)))).toEqual(["aaaaaak3x9fa", "bbbbbbq9w8e7", "  omp-cloud/bbbbbbq9w8e7 · +31 −4 · 2 files · pushed to omp-cloud/bbbbbbq9w8e7"]);
 		});
 
 		test("every repository's group is open: a terminal has no way to open a fold of the card", () => {
@@ -828,26 +802,21 @@ describe("the list card", () => {
 			expect(paint(nativeInventory(card()), 100).join("\n")).toContain("OtherWork");
 		});
 
-		test("a thread's tile lines carry its name, context meter, stats, archive note and age", () => {
+		test("a thread's row carries its name, heading and stats, its title under it, and an archived one says so", () => {
 			const text = paint(nativeInventory(one()), 120).join("\n");
-			expect(text).toContain("FixLoginRedirect");
-			expect(text).toContain("10%");
-			expect(text).toContain("cost $0.42");
-			expect(text).toContain("id k3x9fa");
-			expect(text).toContain("Fix the login redirect loop");
+			expect(text).toContain("FixLoginRedirect ⟦cloud⟧ Fix login redirect 7 req · 19.0k tok · 4m 12s");
+			expect(text).toContain("  Fix the login redirect loop");
 			expect(text).toContain("$0.42 listed");
-			// A named thread's title is its own row too, and an archived one says so.
-			const parked = paint(nativeInventory(one({ metrics: null, archivedAt: new Date(2026, 9, 8, 12).toISOString() })), 120).join("\n");
-			expect(parked).toContain("archived Oct 8 · the next message restores it");
-			// Without metrics the tile is its stage alone.
-			expect(paint(nativeInventory(one({ metrics: null })), 120).join("\n")).not.toMatch(/cost|ctx/);
+			expect(paint(nativeInventory(one({ metrics: null, archivedAt: new Date(2026, 9, 8, 12).toISOString() })), 120).join("\n")).toContain("FixLoginRedirect ⟦cloud⟧ [archived]");
+			// Without metrics the row has no stats.
+			expect(paint(nativeInventory(one({ metrics: null })), 120).join("\n")).not.toMatch(/ req|tok|\$/);
 		});
 
-		test("a thread whose latest turn failed reads as failed", () => {
+		test("a thread whose latest turn failed reads as failed, with the failure under its row", () => {
 			const latest = { id: 3, state: "failed" as const, title: "", reply: "", error: "spend cap reached", completedAt: "" };
 			const text = paint(nativeInventory(one({ latest })), 120).join("\n");
-			expect(text).toContain("✕");
-			expect(text).toContain("spend cap reached");
+			expect(text).toContain(`${PLAIN_THEME.symbols.symbol("status.error")} FixLoginRedirect`);
+			expect(text).toContain("  spend cap reached");
 		});
 	});
 
@@ -1116,21 +1085,23 @@ describe("card renderer", () => {
 		}
 	});
 
-	test("every card kind is a node tree a plain terminal paints; the turn card shows reply, diffstat and a collapsed events fold", () => {
+	test("every card kind is a node tree a plain terminal paints; a folded turn card is its head and its agent's row, an open one adds the reply, the artifacts and the events", () => {
 		const inv = inventoryCard(whoami(), [summary({ id: ID })], NOW);
 		const notice = noticeCard(ID, "Pulled omp-cloud/x @ 01234567", ["2 commits · +3 −1", "  abc1234 add one", "next: git merge --ff-only omp-cloud/x"], "Some **bold** reply");
 		for (const d of [launch(), turnCard(), question(), inv, notice, updateCard("0.5.1", "notes"), loginCard({ provider: "openai-codex", url: "https://example.com/x", userCode: "", instructions: "" })]) {
 			expect(paint(renderCard(d), 100).length).toBeGreaterThan(1);
 		}
+		const short = ID.slice(-6);
 		const text = paint(renderCard(turnCard()), 100).join("\n");
-		expect(text).toContain(`${ID} · turn 2 done: Added Greet`);
-		expect(text).toContain("+31");
-		expect(text).toContain("pushed");
-		expect(text).toContain("events (1)");
+		expect(text).toContain(`Cloud AddedGreet turn 2 · +31 −4 · 2 files · 4m12s · $0.42 · ${short}`);
+		expect(text).toContain("AddedGreet ⟦cloud⟧ Added Greet");
+		expect(text).not.toContain("Done.");
 		expect(text).not.toContain("read a.go");
-		expect(paint(renderCard(turnCard(), { expanded: true }), 100).join("\n")).toContain("read a.go");
-		expect(paint(renderCard(turnCard({ prUrl: "https://github.com/o/r/pull/7" })), 200).join("\n")).toContain("PR #7 https://github.com/o/r/pull/7");
-		expect(text).not.toContain("PR #");
+		const open = paint(renderCard(turnCard(), { expanded: true }), 100).join("\n");
+		for (const part of ["Done.", "See tests.", `omp-cloud/${ID} @ 01234567`, "events (1)", "read a.go"]) expect(open).toContain(part);
+		expect(open).toMatch(new RegExp(`Pushed\\s+omp-cloud/${ID}`));
+		expect(paint(renderCard(turnCard({ prUrl: "https://github.com/o/r/pull/7" }), { expanded: true }), 200).join("\n")).toContain("PR #7 https://github.com/o/r/pull/7");
+		expect(open).not.toContain("PR #");
 		const launchText = paint(renderCard(launch(), { expanded: true }), 100).join("\n");
 		expect(launchText).toContain("and 10 more");
 		expect(launchText).toContain("certs/server.pem");
@@ -1155,8 +1126,9 @@ describe("card renderer", () => {
 		const open = renderCard(turnCard(), { expanded: true });
 		expect(keys(open)).toEqual(keys(closed));
 		const folds = (root: UiNode) => walk(tree(root)).flatMap(n => (n.p?.collapsible === true ? [n.p.collapsed] : []));
-		expect(folds(closed)).toEqual([true, true]);
-		expect(folds(open)).toEqual([false, false]);
+		// The tool head, the agent row and the events section.
+		expect(folds(closed)).toEqual([true, true, true]);
+		expect(folds(open)).toEqual([false, false, false]);
 	});
 });
 
@@ -1195,15 +1167,25 @@ describe("buttons on hand-off, result and question cards", () => {
 	/** The card, its bar and, in a terminal, its commands: the children of the column that holds them. */
 	const partsOf = (root: UiNode): Tree[] => kids(kids(tree(root))[0]);
 
-	/** The card node of a thread card's tree. */
+	/** The head node of a thread card's tree: the `tool` of a hand-off or a turn, the `card` of a question or an update. */
 	function cardOf(root: UiNode): Tree {
-		const found = walk(tree(root)).find(n => n.k === "card");
+		const found = walk(tree(root)).find(n => n.k === "card" || n.k === "tool");
 		if (!found) throw new Error("no card");
+		return found;
+	}
+
+	/** The thread's agent row in a card. */
+	function agentOf(root: UiNode): Tree {
+		const found = walk(tree(root)).find(n => n.k === "agent");
+		if (!found) throw new Error("no agent");
 		return found;
 	}
 
 	const headText = (t: Tree): string => spansText(t.p?.head);
 	const statusOf = (t: Tree) => t.p?.status;
+
+	/** What a `tool` head reads as: its title, its target and its facts. */
+	const toolHead = (t: Tree): string => [spansText(t.p?.title), spansText(t.p?.target), ...(Array.isArray(t.p?.meta) ? t.p.meta.map(spansText) : [])].join(" ");
 
 	/** The `act` a click on the node runs. */
 	const clickOf = (n: UiNode): string => String(n.props().actions?.click);
@@ -1310,6 +1292,7 @@ describe("buttons on hand-off, result and question cards", () => {
 		afterEach(() => {
 			QUESTIONS.clear();
 			AGENT_IDS.clear();
+			LIVE_AGENTS.clear();
 		});
 
 		/** What the watcher records from a refetch: question 1 of turn 1 in a turn in state `turnState`. */
@@ -1324,6 +1307,9 @@ describe("buttons on hand-off, result and question cards", () => {
 			const before = root.children()[0];
 			expect(partsOf(root).map(n => n.k)).toEqual(["card", "row"]);
 			expect([cardOf(root).p?.tone, statusOf(cardOf(root))]).toEqual(["warning", "pending"]);
+			// The card reads as the agent's question: its row comes first, idle and badged while it waits.
+			const asking = kids(cardOf(root))[0];
+			expect([asking?.k, asking?.p?.name, asking?.p?.status, asking?.p?.badges]).toEqual(["agent", `Cloud${short}`, "idle", [{ text: "needs you", tone: "warning" }]]);
 			expect(paint(root, 100).join("\n")).toContain("[ Other… ]");
 
 			settle({ ...answered, selected: ["postgres"] });
@@ -1332,7 +1318,8 @@ describe("buttons on hand-off, result and question cards", () => {
 			expect(root.children()[0]).toBe(after);
 			expect(partsOf(root).map(n => n.k)).toEqual(["card"]);
 			const card = cardOf(root);
-			expect([card.p?.role, statusOf(card), card.p?.tone, headText(card)]).toEqual(["omp.cloud.question", "done", "neutral", `${ID} · turn 1 asked`]);
+			expect([card.p?.role, statusOf(card), card.p?.tone, headText(card)]).toEqual(["omp.cloud.question", "done", "neutral", "Question · turn 1 · answered"]);
+			expect([kids(card)[0]?.k, kids(card)[0]?.p?.status, kids(card)[0]?.p?.badges]).toEqual(["agent", "idle", undefined]);
 			expect(walk(tree(root)).some(n => n.k === "rows" || n.k === "canvas")).toBe(false);
 			const list = walk(card).find(n => n.k === "list");
 			expect(list?.p?.actions).toBeUndefined();
@@ -1353,7 +1340,8 @@ describe("buttons on hand-off, result and question cards", () => {
 			// A terminal paints the same: the chosen option marked, the answer in place of the command to type.
 			terminal();
 			const text = paint(root, 100).join("\n");
-			expect(text).toContain(`✓ ${ID} · turn 1 asked`);
+			expect(text).toContain(`✓ Question · turn 1 · answered`);
+			expect(text).not.toContain("needs you");
 			expect(text).toContain(`${radio(true)} postgres`);
 			expect(text).toContain(`${radio(false)} sqlite`);
 			expect(text).toMatch(/answer\s+postgres/);
@@ -1386,12 +1374,12 @@ describe("buttons on hand-off, result and question cards", () => {
 		});
 
 		test("an expired question is cancelled, one whose turn failed is an error, one whose turn was cancelled is cancelled; each says why", () => {
-			const cases: [Partial<Question>, TurnState, string, string, string][] = [
-				[{ expired: true }, "running", "cancelled", "–", "expired without an answer"],
-				[{}, "failed", "error", "✕", "the turn failed before this was answered"],
-				[{}, "cancelled", "cancelled", "–", "the turn was cancelled before this was answered"],
+			const cases: [Partial<Question>, TurnState, string, string, string, string][] = [
+				[{ expired: true }, "running", "cancelled", "–", "expired", "expired without an answer"],
+				[{}, "failed", "error", "✕", "failed", "the turn failed before this was answered"],
+				[{}, "cancelled", "cancelled", "–", "cancelled", "the turn was cancelled before this was answered"],
 			];
-			for (const [over, turnState, status, glyph, line] of cases) {
+			for (const [over, turnState, status, glyph, word, line] of cases) {
 				QUESTIONS.clear();
 				tern();
 				const root = render(question());
@@ -1404,24 +1392,30 @@ describe("buttons on hand-off, result and question cards", () => {
 				expect(walk(card).some(n => n.k === "kv")).toBe(false);
 				terminal();
 				const text = paint(root, 100).join("\n");
-				expect(text).toContain(`${glyph} ${ID} · turn 1 asked`);
+				expect(text).toContain(`${glyph} Question · turn 1 · ${word}`);
 				expect(text).toContain(line);
 			}
 		});
 
-		test("a hand-off the session has no word on is neutral in both renderings: no status chip, no running claim", () => {
+		const symbol = (key: string): string => PLAIN_THEME.symbols.symbol(key);
+		const progress = (over: Partial<AgentProgress> = {}): AgentProgress => ({ index: 0, id: `Cloud${short}`, agent: "cloud", agentSource: "user", status: "running", task: "add retries", recentTools: [], recentOutput: [], toolCount: 4, requests: 2, tokens: 3000, cost: 0.1, durationMs: 5000, ...over });
+
+		test("a hand-off the session has no word on reads as handed off, its agent idle, in both renderings: no running claim", () => {
 			tern();
 			const root = render(launch());
-			expect([statusOf(cardOf(root)), cardOf(root).p?.tone]).toEqual([undefined, "neutral"]);
+			expect([statusOf(cardOf(root)), cardOf(root).p?.tone, cardOf(root).p?.age]).toEqual(["done", undefined, undefined]);
+			expect([agentOf(root).p?.status, agentOf(root).p?.tool, agentOf(root).p?.stats]).toEqual(["idle", null, undefined]);
 			terminal();
-			const [first = ""] = paint(root, 100);
-			expect(first).toContain(`☁ Handed off to ${ID}`);
-			expect(first).not.toMatch(/running|done|failed|cancelled|●/);
-			// A turn of another thread says nothing of the hand-off, and leaves its tree as it was.
+			const [head = "", row = ""] = paint(root, 100);
+			expect(head).toContain(`${symbol("status.success")} Cloud Cloud${short}`);
+			expect(row).toContain(`Cloud${short} ⟦cloud⟧ add retries`);
+			expect(`${head}\n${row}`).not.toMatch(/running|turn/);
+			// A turn or a job of another thread says nothing of the hand-off, and leaves its tree as it was.
 			tern();
 			const built = root.children()[0];
 			QUESTIONS.settle("bbbbbbk3x9fa", [{ id: 1, state: "done", questions: [] }]);
-			expect([statusOf(cardOf(root)), cardOf(root).p?.tone]).toEqual([undefined, "neutral"]);
+			LIVE_AGENTS.setProgress("bbbbbbk3x9fa", progress());
+			expect(agentOf(root).p?.status).toBe("idle");
 			expect(root.children()[0]).toBe(built);
 		});
 
@@ -1431,33 +1425,34 @@ describe("buttons on hand-off, result and question cards", () => {
 			const before = root.children()[0];
 			// What the session-start sync does with a thread it fetched: records its turns.
 			QUESTIONS.settle(ID, [{ id: 1, state: "done", questions: [] }, { id: 2, state: "running", questions: [] }]);
-			expect([statusOf(cardOf(root)), cardOf(root).p?.tone]).toEqual(["running", "pending"]);
+			expect([statusOf(cardOf(root)), agentOf(root).p?.status]).toEqual(["running", "running"]);
 			expect(root.children()[0]).not.toBe(before);
-			expect(headText(cardOf(root))).toContain("turn 2");
+			expect(spansText(agentOf(root).p?.task)).toBe("add retries · turn 2");
 			terminal();
-			const [first = ""] = paint(root, 100);
-			expect(first).toContain(`● Handed off to ${ID}`);
-			expect(first).toContain("turn 2 running");
+			const [head = "", row = ""] = paint(root, 100);
+			expect(head).toContain(`Cloud Cloud${short}`);
+			expect(head).not.toContain(symbol("status.success"));
+			expect(row).toContain("add retries · turn 2");
 		});
 
-		test("a hand-off follows its thread's newest turn: a first turn that failed does not make it failed once later turns finished, and the header names the turn", () => {
+		test("a hand-off follows its thread's newest turn: a first turn that failed does not make it failed once later turns finished, and the agent's task names the turn", () => {
 			tern();
 			const root = render(launch());
 			QUESTIONS.settle(ID, [{ id: 1, state: "failed", questions: [] }]);
-			expect([statusOf(cardOf(root)), cardOf(root).p?.tone]).toEqual(["error", "error"]);
-			expect(headText(cardOf(root))).not.toContain("turn");
+			expect([statusOf(cardOf(root)), cardOf(root).p?.tone, agentOf(root).p?.status]).toEqual(["error", "error", "failed"]);
+			expect(spansText(agentOf(root).p?.task)).toBe("add retries");
 			terminal();
-			expect(paint(root, 100)[0]).toContain("failed");
-			expect(paint(root, 100)[0]).not.toContain("turn 1");
+			expect(paint(root, 100)[0]).toContain(`${symbol("status.error")} Cloud Cloud${short}`);
+			expect(paint(root, 100)[1]).not.toContain("turn 1");
 			tern();
 			QUESTIONS.settle(ID, [{ id: 1, state: "failed", questions: [] }, { id: 2, state: "failed", questions: [] }, { id: 3, state: "done", questions: [] }]);
-			expect([statusOf(cardOf(root)), cardOf(root).p?.tone]).toEqual(["done", "success"]);
-			expect(headText(cardOf(root))).toContain("turn 3");
+			expect([statusOf(cardOf(root)), cardOf(root).p?.tone, agentOf(root).p?.status]).toEqual(["done", undefined, "done"]);
+			expect(spansText(agentOf(root).p?.task)).toBe("add retries · turn 3");
 			terminal();
-			const header = paint(root, 100)[0] ?? "";
-			expect(header).toContain(`✓ Handed off to ${ID}`);
-			expect(header).toContain("turn 3 done");
-			expect(header).not.toContain("failed");
+			const [head = "", row = ""] = paint(root, 100);
+			expect(head).toContain(`${symbol("status.success")} Cloud Cloud${short}`);
+			expect(row).toContain("turn 3");
+			expect(`${head}\n${row}`).not.toContain(symbol("status.error"));
 			// A turn that finished earlier than the newest one does not move it back.
 			tern();
 			QUESTIONS.settle(ID, [{ id: 2, state: "failed", questions: [] }]);
@@ -1468,23 +1463,22 @@ describe("buttons on hand-off, result and question cards", () => {
 			tern();
 			const root = render(launch());
 			QUESTIONS.settle(ID, [{ id: 1, state: "running", questions: [] }]);
-			const chip = () => [statusOf(cardOf(root)), cardOf(root).p?.tone];
-			expect(chip()).toEqual(["running", "pending"]);
-			const cases: [TurnState, string, string, string, string][] = [
-				["queued", "running", "pending", "●", "running"],
-				["done", "done", "success", "✓", "done"],
-				["failed", "error", "error", "✕", "failed"],
-				["cancelled", "cancelled", "muted", "–", "cancelled"],
+			const chip = () => [statusOf(cardOf(root)), agentOf(root).p?.status];
+			expect(chip()).toEqual(["running", "running"]);
+			const cases: [TurnState, string, string, string | undefined][] = [
+				["queued", "running", "running", undefined],
+				["done", "done", "done", "status.success"],
+				["failed", "error", "failed", "status.error"],
+				["cancelled", "cancelled", "aborted", "status.aborted"],
 			];
-			for (const [state, status, tone, glyph, word] of cases) {
+			for (const [state, status, agent, glyph] of cases) {
 				tern();
 				QUESTIONS.settle(ID, [{ id: 1, state, questions: [] }]);
-				expect(chip()).toEqual([status, tone]);
-				expect(partsOf(root).map(n => n.k)).toEqual(["card", "row"]);
+				expect(chip()).toEqual([status, agent]);
+				expect(partsOf(root).map(n => n.k)).toEqual(["tool", "row"]);
 				terminal();
-				const header = paint(root, 100)[0] ?? "";
-				expect(header).toContain(`${glyph} Handed off to ${ID}`);
-				expect(header).toContain(word);
+				const head = paint(root, 100)[0] ?? "";
+				expect(head).toContain(`${glyph === undefined ? "" : `${symbol(glyph)} `}Cloud Cloud${short}`);
 			}
 			tern();
 			const settled = root.children()[0];
@@ -1492,6 +1486,27 @@ describe("buttons on hand-off, result and question cards", () => {
 			expect(root.children()[0]).toBe(settled);
 			QUESTIONS.settle(ID, [{ id: 1, state: "running", questions: [] }]);
 			expect(root.children()[0]).not.toBe(settled);
+		});
+
+		test("a hand-off follows the session's job of its thread: the call in flight, the clock and the running stats while the turn runs, the settled stats after, and the agents it started nest under it", () => {
+			tern();
+			const root = render(launch());
+			// The job reports before the ledger has heard of the turn.
+			LIVE_AGENTS.setProgress(ID, progress({ currentTool: "bash", currentToolIntent: "Running tests", currentToolStartMs: Date.now() - 1000 }));
+			expect([statusOf(cardOf(root)), cardOf(root).p?.age, cardOf(root).p?.took]).toEqual(["running", 5000, undefined]);
+			const running = agentOf(root);
+			expect(running.p?.status).toBe("running");
+			expect(running.p?.tool).toMatchObject({ name: "bash", intent: "Running tests" });
+			expect(running.p?.stats).toEqual({ tools: 4, requests: 2, tokens: 3000, cost: 0.1, age: 5000 });
+			terminal();
+			expect(paint(root, 100)[1]).toContain(`Cloud${short} ⟦cloud⟧ add retries bash: Running tests`);
+			tern();
+			LIVE_AGENTS.setChildren(ID, [{ key: "c1", kind: "task", agent: "Scout", label: "Scout", description: "find the tests", status: "running", startedAt: Date.now(), parent: "" }]);
+			expect(walk(agentOf(root)).filter(n => n.k === "agent").map(n => n.p?.name)).toEqual([`Cloud${short}`, "Scout"]);
+			LIVE_AGENTS.setProgress(ID, progress({ status: "completed", durationMs: 9000 }));
+			QUESTIONS.settle(ID, [{ id: 1, state: "done", questions: [] }]);
+			expect([statusOf(cardOf(root)), cardOf(root).p?.age, cardOf(root).p?.took]).toEqual(["done", undefined, 9000]);
+			expect([agentOf(root).p?.status, agentOf(root).p?.tool, agentOf(root).p?.stats]).toEqual(["done", null, { tools: 4, requests: 2, tokens: 3000, cost: 0.1, took: 9000 }]);
 		});
 
 		test("an open question's options are all unselected, in omp's ask markers; a multi-choice one has unchecked boxes", () => {
@@ -1509,10 +1524,10 @@ describe("buttons on hand-off, result and question cards", () => {
 			terminal();
 			const frame = PLAIN_THEME.symbols.box;
 			const cases: [CardDetails, string][] = [
-				[launch(), `☁ Handed off to ${ID}`],
-				[turnCard(), `✓ ${ID} · turn 2 done: Added Greet`],
-				[turnCard({ state: "failed", error: "boom" }), `✕ ${ID} · turn 2 failed`],
-				[question(), `? ${ID} · turn 1 asks (2 questions)`],
+				[launch(), `${symbol("status.success")} Cloud Cloud${short}`],
+				[turnCard(), `${symbol("status.success")} Cloud AddedGreet turn 2 · +31 −4 · 2 files · 4m12s · $0.42 · ${short}`],
+				[turnCard({ state: "failed", error: "boom" }), `${symbol("status.error")} Cloud AddedGreet turn 2 · 4m12s · $0.42 · ${short}`],
+				[question(), "? Question · turn 1 · 2 questions"],
 				[updateCard("0.5.1", "notes"), "☁ omp-cloud 0.5.1 is ready"],
 			];
 			for (const [d, header] of cases) {
@@ -1526,57 +1541,61 @@ describe("buttons on hand-off, result and question cards", () => {
 				}
 				expect(paint(render(d), 100)[0]).toContain(header);
 			}
-			// The metrics ride the body's first row.
-			expect(paint(render(turnCard()), 100).join("\n")).toContain("4m12s · anthropic/claude-sonnet-5-5 · $0.42");
+			// The turn's numbers ride the agent's row; the head then leaves the duration to it.
+			const [head = "", row = ""] = paint(render(turnCard({ stats: { requests: 3, tools: 5, tokens: 12_000, cost: 0.42, ms: 252_000 } })), 100);
+			expect(head).toContain(`Cloud AddedGreet turn 2 · +31 −4 · 2 files · $0.42 · ${short}`);
+			expect(row).toContain("AddedGreet ⟦cloud⟧ Added Greet 3 req · 12.0k tok · 4m 12s");
 		});
 
-		test("the card heads lead with the agent id the session registered, the thread's name as the description, in both renderings; without one they keep the thread name and id", () => {
+		test("the cards name the thread's agent by the id the session registered, else by its job id, in both renderings; the thread's name is the agent's task", () => {
 			tern();
 			const named = { name: "Print greeting to hello file" };
 			const live = [render(launch(named)), render(turnCard(named)), render(question(named))] as const;
 			const [launched, turned, asked] = live;
-			const first = (root: UiNode) => {
+			const painted = (root: UiNode) => {
 				terminal();
-				const row = paint(root, 120)[0] ?? "";
+				const out = paint(root, 120).join("\n");
 				tern();
-				return row;
+				return out;
 			};
-			const nativeHead = (root: UiNode) => headText(cardOf(root));
-			// No agent id: the thread name and the id.
+			const names = (root: UiNode) => [cardOf(root).k === "tool" ? spansText(cardOf(root).p?.target) : undefined, agentOf(root).p?.name];
+			// No agent id: the job id omp's tray gives the thread, from its name, else its title, else its short id.
+			expect(live.map(names)).toEqual([
+				["PrintGreetingToHelloFile", "PrintGreetingToHelloFile"],
+				["PrintGreetingToHelloFile", "PrintGreetingToHelloFile"],
+				[undefined, "PrintGreetingToHelloFile"],
+			]);
+			expect(names(render(turnCard()))).toEqual(["AddedGreet", "AddedGreet"]);
+			// The short id the commands take ends the head's facts, unless the name already ends with it.
+			expect(toolHead(cardOf(launched))).toBe(`Cloud PrintGreetingToHelloFile ${short}`);
+			expect(toolHead(cardOf(render(launch())))).toBe(`Cloud Cloud${short}`);
+			// The session registers the agent: every card, already on screen, names it so from the next frame.
+			AGENT_IDS.set(ID, "Greeter");
 			for (const c of live) {
-				expect(first(c)).toContain(`Print greeting to hello file · ${ID}`);
-				expect(nativeHead(c)).toContain(`Print greeting to hello file · ${ID}`);
+				expect(agentOf(c).p?.name).toBe("Greeter");
+				expect(painted(c)).toContain("Greeter ⟦cloud⟧");
+				expect(painted(c)).not.toContain("PrintGreetingToHelloFile");
 			}
-			// The session registers the agent: every card, already on screen, leads with its id from the next frame.
-			AGENT_IDS.set(ID, "PrintGreetingToHelloFile");
-			for (const c of live) {
-				expect(first(c)).toContain("PrintGreetingToHelloFile");
-				expect(first(c)).not.toContain(ID);
-				expect(nativeHead(c)).toContain("PrintGreetingToHelloFile");
-				expect(nativeHead(c)).not.toContain(ID);
-			}
-			expect(first(launched)).toContain("Handed off to PrintGreetingToHelloFile: Print greeting to hello file");
-			expect(nativeHead(launched)).toBe("☁ Handed off to PrintGreetingToHelloFile: Print greeting to hello file");
-			// A turn keeps its own title as the description; the name stands in only when it has none.
-			expect(first(turned)).toContain("PrintGreetingToHelloFile · turn 2 done: Added Greet");
-			expect(nativeHead(turned)).toBe("PrintGreetingToHelloFile · turn 2 done: Added Greet");
-			expect(nativeHead(render(turnCard({ ...named, title: "" })))).toBe("PrintGreetingToHelloFile · turn 2 done: Print greeting to hello file");
-			expect(nativeHead(asked)).toBe("PrintGreetingToHelloFile · turn 1 asks (2 questions): Print greeting to hello file");
-			// A card with no name has the agent id alone; plain text follows the same rule.
-			expect(nativeHead(render(question()))).toBe("PrintGreetingToHelloFile · turn 1 asks (2 questions)");
-			expect(cardPlain(launch(named))[0]).toBe("☁ Handed off to PrintGreetingToHelloFile: Print greeting to hello file");
-			expect(cardPlain(turnCard(named))[0]).toBe("✓ PrintGreetingToHelloFile · turn 2 done: Added Greet");
-			expect(cardPlain(question(named))[0]).toBe("? PrintGreetingToHelloFile · turn 1 asks (2 questions): Print greeting to hello file");
+			expect(toolHead(cardOf(launched))).toBe(`Cloud Greeter ${short}`);
+			// The name is the agent's task; a turn's own title stands in for it, the name only when it has none.
+			expect(spansText(agentOf(launched).p?.task)).toBe("Print greeting to hello file");
+			expect(spansText(agentOf(turned).p?.task)).toBe("Added Greet");
+			expect(spansText(agentOf(render(turnCard({ ...named, title: "" }))).p?.task)).toBe("Print greeting to hello file");
+			expect(spansText(agentOf(asked).p?.task)).toBe("Print greeting to hello file");
+			// Plain text leads with the agent id and the name.
+			expect(cardPlain(launch(named))[0]).toBe("☁ Handed off to Greeter: Print greeting to hello file");
+			expect(cardPlain(turnCard(named))[0]).toBe("✓ Greeter · turn 2 done: Added Greet");
+			expect(cardPlain(question(named))[0]).toBe("? Greeter · turn 1 asks (2 questions): Print greeting to hello file");
 			// Another thread's card is untouched; the model's text keeps the thread id it must use.
-			expect(nativeHead(render(turnCard({ thread: "bbbbbbk3x9fa", name: "" })))).toContain("bbbbbbk3x9fa");
+			expect(names(render(turnCard({ thread: "bbbbbbk3x9fa", name: "" })))).toEqual(["AddedGreet", "AddedGreet"]);
 			expect(cardContent(turnCard(named))).toContain(`Print greeting to hello file · ${ID}`);
 			// An agent id of another thread leaves the card's tree as it was.
 			const built = launched.children()[0];
 			AGENT_IDS.set("bbbbbbk3x9fa", "Other");
 			expect(launched.children()[0]).toBe(built);
-			// Dropped again (the agent was released): the thread name returns.
+			// Dropped again (the agent was released): the job id returns.
 			AGENT_IDS.set(ID, undefined);
-			expect(nativeHead(launched)).toContain(`Print greeting to hello file · ${ID}`);
+			expect(names(launched)).toEqual(["PrintGreetingToHelloFile", "PrintGreetingToHelloFile"]);
 		});
 
 		test("a question still open in a running turn stays pending; an answer for another question or thread does not settle it", () => {
@@ -1623,15 +1642,15 @@ describe("buttons on hand-off, result and question cards", () => {
 		expect(buttons(render(question({ turn: 4, questionId: 9 }))).at(-1)?.act).toBe("answer-other|4:9");
 	});
 
-	test("every card kind is a card with its status, tone and head over the bar, and no rows node at any depth", () => {
+	test("a hand-off and a turn are a `tool` head over the agent's row, a question and the update a card, each over the bar, and no rows node at any depth", () => {
 		tern();
-		const cases: [CardDetails, { role: string; status: string | undefined; tone: string; head: string }][] = [
-			[launch(), { role: "omp.cloud.launch", status: undefined, tone: "neutral", head: `☁ Handed off to ${ID}` }],
-			[turnCard(), { role: "omp.cloud.turn", status: "done", tone: "success", head: `${ID} · turn 2 done: Added Greet` }],
-			[turnCard({ state: "failed", error: "spend cap reached" }), { role: "omp.cloud.turn", status: "error", tone: "error", head: `${ID} · turn 2 failed: Added Greet` }],
-			[question(), { role: "omp.cloud.question", status: "pending", tone: "warning", head: `${ID} · turn 1 asks (2 questions)` }],
-			[updateCard("0.5.1", ""), { role: "omp.cloud.update", status: "done", tone: "success", head: "☁ omp-cloud 0.5.1 is ready" }],
-			[updateCard("0.5.1", "notes"), { role: "omp.cloud.update", status: "done", tone: "success", head: "☁ omp-cloud 0.5.1 is ready" }],
+		const cases: [CardDetails, { k: string; role: string; status: string; tone: string | undefined; head?: string }][] = [
+			[launch(), { k: "tool", role: "omp.cloud.launch", status: "done", tone: undefined }],
+			[turnCard(), { k: "tool", role: "omp.cloud.turn", status: "done", tone: undefined }],
+			[turnCard({ state: "failed", error: "spend cap reached" }), { k: "tool", role: "omp.cloud.turn", status: "error", tone: "error" }],
+			[question(), { k: "card", role: "omp.cloud.question", status: "pending", tone: "warning", head: "Question · turn 1 · 2 questions" }],
+			[updateCard("0.5.1", ""), { k: "card", role: "omp.cloud.update", status: "done", tone: "success", head: "☁ omp-cloud 0.5.1 is ready" }],
+			[updateCard("0.5.1", "notes"), { k: "card", role: "omp.cloud.update", status: "done", tone: "success", head: "☁ omp-cloud 0.5.1 is ready" }],
 		];
 		for (const expanded of [false, true]) {
 			for (const [d, want] of cases) {
@@ -1639,74 +1658,98 @@ describe("buttons on hand-off, result and question cards", () => {
 				const inner = kids(tree(root))[0];
 				expect(inner?.p?.role).toBe("omp.cloud.card");
 				expect(walk(tree(root)).some(n => n.k === "rows" || n.k === "canvas")).toBe(false);
-				expect(partsOf(root).map(n => n.k)).toEqual(["card", "row"]);
+				expect(partsOf(root).map(n => n.k)).toEqual([want.k, "row"]);
 				expect(partsOf(root)[1]?.key).toBe("actions");
 				const card = cardOf(root);
-				expect([card.p?.role, card.p?.status, card.p?.tone, headText(card)]).toEqual([want.role, want.status, want.tone, want.head]);
+				expect([card.p?.role, card.p?.status, card.p?.tone]).toEqual([want.role, want.status, want.tone]);
+				if (want.head !== undefined) expect(headText(card)).toBe(want.head);
+				if (want.k !== "tool") continue;
+				// omp's task card: a `Cloud` tool, folded with the message, whose one child is the thread's agent; folded, it keeps the agent's (folded) row.
+				expect([card.key, card.p?.name, spansText(card.p?.title), card.p?.frame, card.p?.collapsible, card.p?.collapsed, card.p?.preview]).toEqual(["card", "cloud", "Cloud", "card", true, !expanded, "children"]);
+				expect(kids(card).map(n => [n.k, n.key, n.p?.agent, n.p?.collapsed])).toEqual([["agent", ID, "cloud", !expanded]]);
 			}
 		}
 	});
 
-	test("a turn card: metrics, diffstat and push line, the reply as markdown and the events, collapsible with a preview", () => {
+	test("a turn card: the agent's settled row with the turn's numbers, the reply as omp's task output, the artifacts and the events as its body", () => {
 		tern();
-		const card = cardOf(render(turnCard()));
-		expect([card.p?.collapsible, card.p?.collapsed, card.p?.preview]).toEqual([true, true, { lines: 12 }]);
-		expect(kids(card).map(n => n.key)).toEqual(["metrics", "result", "reply", "events"]);
-		const [metrics, result, reply, events] = kids(card);
-		expect(spanText(metrics)).toBe("4m12s · anthropic/claude-sonnet-5-5 · $0.42");
-		expect(spanText(result)).toContain("+31 −4");
-		expect(spanText(result)).toContain("2 files");
-		expect(spanText(result)).toContain(`omp-cloud/${ID} @ 01234567`);
-		expect(reply?.k === "md" && reply.p?.text).toBe("Done.\n\nSee **tests**.");
+		const stats = { requests: 3, tools: 5, tokens: 12_000, cost: 0.42, context: { tokens: 19_000, window: 200_000 }, ms: 252_000 };
+		const root = render(turnCard({ stats }));
+		expect([cardOf(root).p?.status, cardOf(root).p?.took, cardOf(root).p?.meta]).toEqual(["done", 252_000, ["turn 2", "+31 −4 · 2 files", "$0.42", short]]);
+		const agent = agentOf(root);
+		expect([agent.key, agent.p?.status, agent.p?.model, agent.p?.collapsed, agent.p?.tool, spansText(agent.p?.task)]).toEqual([ID, "done", "anthropic/claude-sonnet-5-5", true, null, "Added Greet"]);
+		expect(agent.p?.stats).toMatchObject({ tools: 5, requests: 3, tokens: 12_000, cost: 0.42, took: 252_000 });
+		expect(isRecord(agent.p?.stats) ? agent.p.stats.context : undefined).toBeCloseTo(0.095);
+		expect(kids(agent).map(n => n.key)).toEqual(["reply", "artifacts", "events"]);
+		const [reply, artifacts, events] = kids(agent);
+		expect([reply?.k, reply?.p?.role, reply?.p?.text]).toEqual(["md", "omp.task.output", "Done.\n\nSee **tests**."]);
+		expect(itemsOf(artifacts).map(i => [spansText(i.k), spansText(i.v)])).toEqual([
+			["Branch", `omp-cloud/${ID} @ 01234567`],
+			["Pushed", `omp-cloud/${ID}`],
+			["Changes", "+31 −4 · 2 files"],
+		]);
 		expect(events?.k === "section" && [events.p?.collapsible, events.p?.collapsed]).toEqual([true, true]);
 		expect(kids(events).map(spanText)).toEqual(["read a.go"]);
-		// Expanded: the card and its events are open.
-		const open = cardOf(render(turnCard(), true));
-		expect(open.p?.collapsed).toBe(false);
-		expect(walk(open).find(n => n.key === "events")?.p?.collapsed).toBe(false);
-		// An unpushed result says so; a failed one shows its error where the reply was and has no diffstat.
-		expect(spanText(kids(cardOf(render(turnCard({ pushed: false })))).find(n => n.key === "result"))).toContain("not pushed");
-		expect(spanText(kids(cardOf(render(turnCard({ pushed: false, pushError: "denied" })))).find(n => n.key === "result"))).toContain("push failed: denied");
-		const failed = cardOf(render(turnCard({ state: "failed", error: "spend cap reached", events: [] })));
-		expect(kids(failed).map(n => n.key)).toEqual(["metrics", "reply"]);
-		expect(kids(failed).find(n => n.key === "reply")?.p?.text).toBe("spend cap reached");
+		// Open: the head, the agent and its events are open.
+		const open = render(turnCard(), true);
+		expect([cardOf(open).p?.collapsed, agentOf(open).p?.collapsed, walk(tree(open)).find(n => n.key === "events")?.p?.collapsed]).toEqual([false, false, false]);
+		// A card of an older plugin has no numbers: the head keeps its duration as written and the agent has no stats.
+		const old = render(turnCard());
+		expect([cardOf(old).p?.took, cardOf(old).p?.meta, agentOf(old).p?.stats]).toEqual([undefined, ["turn 2", "+31 −4 · 2 files", "4m12s", "$0.42", short], undefined]);
+		// An unpushed result says so and a push error takes its place; a failed turn shows its error as its output and has no artifacts.
+		const pushRows = (over: Partial<TurnCard>) =>
+			itemsOf(walk(tree(render(turnCard(over)))).find(n => n.key === "artifacts"))
+				.map(i => [spansText(i.k), spansText(i.v)])
+				.filter(r => r[0]?.startsWith("Push"));
+		expect(pushRows({ pushed: false })).toEqual([["Pushed", "no"]]);
+		expect(pushRows({ pushed: false, pushError: "denied" })).toEqual([["Push error", "denied"]]);
+		const failed = render(turnCard({ state: "failed", error: "spend cap reached", events: [] }));
+		expect([cardOf(failed).p?.meta, agentOf(failed).p?.status]).toEqual([["turn 2", "4m12s", "$0.42", short], "failed"]);
+		expect(kids(agentOf(failed)).map(n => [n.key, n.p?.role, n.p?.text])).toEqual([["reply", "omp.task.output", "spend cap reached"]]);
 	});
 
-	test("a turn card with a pull request shows `PR #N <url>` after the result line; without one there is no such node", () => {
+	test("a turn card with a pull request lists `PR #N <url>` among its artifacts; without one, or for a failed turn, there is none", () => {
 		tern();
 		const url = "https://github.com/o/r/pull/7";
-		const card = cardOf(render(turnCard({ prUrl: url })));
-		expect(kids(card).map(n => n.key)).toEqual(["metrics", "result", "pr", "reply", "events"]);
-		expect(spanText(kids(card).find(n => n.key === "pr"))).toBe(`PR #7 ${url}`);
-		expect(kids(cardOf(render(turnCard()))).some(n => n.key === "pr")).toBe(false);
-		const failed = cardOf(render(turnCard({ state: "failed", error: "x", prUrl: url })));
-		expect(kids(failed).some(n => n.key === "pr")).toBe(false);
+		const artifacts = (root: UiNode) => itemsOf(walk(tree(root)).find(n => n.key === "artifacts")).map(i => [spansText(i.k), spansText(i.v)]);
+		expect(artifacts(render(turnCard({ prUrl: url })))).toContainEqual(["Pull request", `PR #7 ${url}`]);
+		expect(artifacts(render(turnCard())).map(([k]) => k)).not.toContain("Pull request");
+		expect(walk(tree(render(turnCard({ state: "failed", error: "x", prUrl: url })))).some(n => n.key === "artifacts")).toBe(false);
 	});
 
-	test("a launch card: the facts as a kv, the files and warnings as sections", () => {
+	test("a hand-off card: the prompt as the agent's assignment, its facts as a kv and its files and warnings as sections in the agent's body; a scratch or read-only one is badged", () => {
 		tern();
-		const card = cardOf(render(launch()));
-		expect([card.p?.collapsible, card.p?.preview]).toEqual([true, { lines: 12 }]);
-		expect(kids(card).map(n => n.key)).toEqual(["facts", "untracked", "withheld", "warnings"]);
-		const facts = kids(card)[0];
+		const root = render(launch());
+		expect([cardOf(root).p?.collapsible, cardOf(root).p?.collapsed, cardOf(root).p?.badges]).toEqual([true, true, undefined]);
+		const agent = agentOf(root);
+		expect([agent.key, agent.p?.model, agent.p?.thinking, spansText(agent.p?.task)]).toEqual([ID, "anthropic/claude-sonnet-5-5", "thinkingHigh", "add retries"]);
+		expect(agent.p?.hovercard).toEqual({ k: "md", p: { role: "omp.task.assignment", text: "add retries" } });
+		expect(kids(agent).map(n => n.key)).toEqual(["assignment", "facts", "untracked", "withheld", "warnings"]);
+		const facts = kids(agent)[1];
 		expect(itemsOf(facts).map(i => spansText(i.k))).toEqual(["model", "repo", "shipped", "setup", "overlays"]);
 		expect(String(itemsOf(facts)[0]?.v)).toContain("thinking high");
-		expect(kids(walk(card).find(n => n.key === "untracked")).map(spanText)).toEqual(["a.txt", "b.txt", "and 10 more"]);
-		expect(kids(walk(card).find(n => n.key === "withheld")).map(spanText)).toEqual([".env.local", "certs/server.pem"]);
-		expect(kids(walk(card).find(n => n.key === "warnings")).map(spanText)).toEqual(["conversation is large"]);
-		const bare = cardOf(render(launch({ untracked: [], untrackedTotal: 0, withheld: [], warnings: [] })));
-		expect(kids(bare).map(n => n.key)).toEqual(["facts"]);
+		expect(kids(walk(agent).find(n => n.key === "untracked")).map(spanText)).toEqual(["a.txt", "b.txt", "and 10 more"]);
+		expect(kids(walk(agent).find(n => n.key === "withheld")).map(spanText)).toEqual([".env.local", "certs/server.pem"]);
+		expect(kids(walk(agent).find(n => n.key === "warnings")).map(spanText)).toEqual(["conversation is large"]);
+		const bare = agentOf(render(launch({ untracked: [], untrackedTotal: 0, withheld: [], warnings: [] })));
+		expect(kids(bare).map(n => n.key)).toEqual(["assignment", "facts"]);
+		expect(cardOf(render(launch({ scratch: true, readOnly: true }))).p?.badges).toEqual([{ text: "scratch" }, { text: "read-only" }]);
+		// A terminal keeps the folded agent's line under the head.
+		terminal();
+		expect(cardOf(render(launch())).p?.preview).toEqual({ lines: 12 });
 	});
 
-	test("a fold of the card reaches the host's own handler, which folds the message; a fold of a section inside it stays in the card", () => {
+	test("a fold of the card reaches the host's own handler, which folds the message; a fold of the agent or of a section inside it stays in the card", () => {
 		tern();
 		const folds: boolean[] = [];
 		const root = render(turnCard(), true);
 		const host = col(root, {}, undefined, { onToggle: collapsed => void folds.push(collapsed) });
-		const card = nodes(host).find(n => n.kind === "card");
+		const card = nodes(host).find(n => n.kind === "tool");
+		const agent = nodes(host).find(n => n.kind === "agent");
 		const events = nodes(host).find(n => n.key() === "events");
-		if (!card || !events) throw new Error("no card or events section");
-		deliver(host, events, { type: "toggle", key: "card/events", collapsed: true });
+		if (!card || !agent || !events) throw new Error("no card, agent or events section");
+		deliver(host, events, { type: "toggle", key: `card/${ID}/events`, collapsed: true });
+		deliver(host, agent, { type: "toggle", key: `card/${ID}`, collapsed: true });
 		expect(folds).toEqual([]);
 		deliver(host, card, { type: "toggle", key: "card", collapsed: true });
 		expect(folds).toEqual([true]);

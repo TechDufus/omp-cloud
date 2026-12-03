@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { z } from "@oh-my-pi/omptype/zod";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { LIVE_AGENTS } from "../src/agent-node";
 import type { CallOptions } from "../src/api";
 import type { CloudsView, ConnectionSource } from "../src/config";
 import type { ConnectOutcome } from "../src/connect";
@@ -1759,7 +1760,7 @@ describe("views of a result", () => {
 		r.w.threads.set(OTHER, detail({ id: OTHER, title: "Run tests", phase: "working", origin: "tool", session: SESSION, lastActivityAt: "2026-01-01T00:03:00Z", activity: { kind: "tool", text: "bash: bun test", at: "2026-01-01T00:03:00Z" } }));
 	}
 
-	test("a wait is omp's wait card: `waiting on N of M jobs`, the done count, a frame of job tiles and the info tone", async () => {
+	test("a wait is omp's wait card: `waiting on N of M jobs`, the done count, an agent row per thread and the info tone", async () => {
 		const r = rig();
 		twoThreads(r);
 		r.behaviour.waitFor = async () => [
@@ -1774,14 +1775,14 @@ describe("views of a result", () => {
 			{ t: " 1 done", s: "success" },
 		]);
 		expect(toneOf(view)).toBe("info");
-		const roles = viewRoles(view);
-		expect(roles.filter(x => x === "omp.job.tiles")).toHaveLength(1);
-		expect(roles.filter(x => x === "omp.job.tile")).toHaveLength(2);
-		// A result is history: no tile counts on.
-		expect(viewNodes(view).filter(n => n.k === "elapsed").every(n => n.p && "stopped" in n.p)).toBe(true);
+		const agents = viewNodes(view).filter(n => n.k === "agent");
+		// Running threads first, as omp orders its jobs.
+		expect(agents.map(a => a.key)).toEqual([OTHER, ID]);
+		expect(agents.map(a => a.p?.status)).toEqual(["running", "idle"]);
+		expect(agents.map(a => a.p?.name)).toEqual(["RunTests", "AddGreet"]);
 	});
 
-	test("a plain terminal paints the wait card: the head, then a tile for each thread", async () => {
+	test("a plain terminal paints the wait card: the head, then an agent row for each thread", async () => {
 		const r = rig();
 		twoThreads(r);
 		r.behaviour.waitFor = async () => [
@@ -1792,8 +1793,8 @@ describe("views of a result", () => {
 		if (!built) throw new Error("the result has no view");
 		const rows = paint(built, 100);
 		expect(rows[0]).toBe("waiting on 1 of 2 jobs 1 done");
-		expect(rows.join("\n")).toContain("RunTests");
-		expect(rows.join("\n")).toContain("bash: bun test");
+		expect(rows[1]).toContain("RunTests");
+		expect(rows[2]).toContain("AddGreet");
 	});
 
 	test("when nothing runs the head counts the jobs settled; a failed thread makes it a warning", async () => {
@@ -1831,7 +1832,7 @@ describe("views of a result", () => {
 		expect(JSON.stringify(nothing.c)).toContain("no thread you started in this session is working or waiting");
 	});
 
-	test("a thread that is gone or out of reach is a note under the tiles", async () => {
+	test("a thread that is gone or out of reach is a note under the rows", async () => {
 		const r = rig();
 		r.behaviour.waitFor = async () => [
 			{ threadId: ID, outcome: "done", turn: 1 },
@@ -1839,15 +1840,16 @@ describe("views of a result", () => {
 		];
 		const view = viewOf(await call(r, { op: "wait", thread: ID }));
 		expect(JSON.stringify(view.c)).toContain(`${OTHER}: deleted, the thread is gone`);
-		expect(viewRoles(view).filter(x => x === "omp.job.tile")).toHaveLength(1);
+		expect(viewNodes(view).filter(n => n.k === "agent")).toHaveLength(1);
 	});
 
-	test("status draws the same card: tiles of the threads, a facts line for each, and the failures as errors", async () => {
+	test("status draws the same card: an agent row per thread with its facts as its body, and the failures as errors", async () => {
 		const r = rig();
 		twoThreads(r);
 		const view = viewOf(await call(r, { op: "status", thread: [ID, OTHER, "zzzz"] }));
 		expect(headText(view)).toBe("waiting on 1 of 2 jobs 1 done");
-		expect(viewRoles(view)).toEqual(expect.arrayContaining(["omp.job.tiles", "omp.job.tile", "omp.tool.stats", "omp.tool.error"]));
+		expect(viewNodes(view).filter(n => n.k === "agent")).toHaveLength(2);
+		expect(viewRoles(view)).toEqual(expect.arrayContaining(["omp.tool.stats", "omp.tool.error"]));
 		expect(JSON.stringify(view.c)).toContain('no thread matches \\"zzzz\\"');
 		expect(toneOf(view)).toBe("warning");
 
@@ -1857,7 +1859,7 @@ describe("views of a result", () => {
 		expect(JSON.stringify(one.c)).toContain(`${ID} · anthropic/claude-sonnet-5-5 · following no`);
 	});
 
-	test("a list is the list card's tiles, grouped by repository, with a thread that waits for an answer asking it", async () => {
+	test("a list is an agent row per thread, grouped by repository, with a thread that waits for an answer asking it", async () => {
 		const r = rig();
 		r.w.page = () => ({
 			threads: [
@@ -1873,7 +1875,9 @@ describe("views of a result", () => {
 		const heads = sections.map(s => (Array.isArray(s.p?.head) ? (s.p.head as readonly TspSpan[]).map(x => x.t).join("") : ""));
 		expect(heads[0]).toStartWith("acme/app");
 		expect(heads[1]).toStartWith("lib");
-		expect(viewRoles(view)).toEqual(expect.arrayContaining(["omp.job.tiles", "omp.job.tile", "omp.cloud.ask"]));
+		expect(viewNodes(view).filter(n => n.k === "agent").map(a => a.key)).toEqual([ID, OTHER]);
+		expect(viewNodes(view).find(n => n.k === "agent" && n.key === ID)?.p?.badges).toEqual([{ text: "needs you", tone: "warning" }]);
+		expect(viewRoles(view)).toContain("omp.cloud.ask");
 		expect(JSON.stringify(view.c)).toContain("Which database?");
 		expect(JSON.stringify(view.c)).toContain("the next page continues from the cursor");
 
@@ -1881,7 +1885,7 @@ describe("views of a result", () => {
 		expect(JSON.stringify(viewOf(await call(r, { op: "list" })).c)).toContain("no threads");
 	});
 
-	test("every other op is a head over a kv or md body", async () => {
+	test("delegate, send, stop and pull draw an agent row per thread; every other op is a head over a kv or md body", async () => {
 		const r = rig();
 		const launched: DelegatedThread = {
 			ok: true,
@@ -1897,17 +1901,24 @@ describe("views of a result", () => {
 		};
 		const refused: LaunchFailure = { ok: false, index: 1, workspace: "repo", error: new CloudError({ code: "invalid", message: "bad ref", retriable: false, outcomeKnown: true }) };
 		r.behaviour.delegate = () => ({ defaultWorkspace: "repo", outcomes: [launched, refused] });
-		const delegated = viewOf(await call(r, { op: "delegate", tasks: [{ task: "a" }, { task: "b" }] }));
+		const delegateArgs: ToolParams = { op: "delegate", tasks: [{ task: "a" }, { task: "b" }] };
+		const launch = await call(r, delegateArgs);
+		// No turn of the thread runs in this session: the row stands where the call left it.
+		LIVE_AGENTS.clear();
+		const drawn = renderResult(launch, FINAL, undefined, delegateArgs);
+		if (!drawn) throw new Error("the result has no view");
+		const delegated = tree(drawn);
 		expect(headText(delegated)).toBe("Cloud delegate 1 started, 1 failed");
 		expect(toneOf(delegated)).toBe("warning");
-		expect(viewNodes(delegated).filter(n => n.k === "section")).toHaveLength(2);
-		expect(viewNodes(delegated).some(n => n.k === "kv")).toBe(true);
+		const rowsOf = (view: View): Tree[] => viewNodes(view).filter(n => n.k === "agent");
+		expect(rowsOf(delegated).map(a => a.p)).toEqual([expect.objectContaining({ name: "AddGreet", task: "a", status: "pending", model: "anthropic/claude-sonnet-5-5", badges: [{ text: "read-only" }] })]);
+		expect(viewRoles(delegated)).toContain("omp.task.assignment");
+		expect(JSON.stringify(delegated.c)).toContain("task 2: invalid: bad ref");
+		expect(JSON.stringify(delegated.c)).toContain("model x is not available");
 
 		const info = viewOf(await call(r, { op: "info" }));
 		expect(headText(info)).toStartWith("Cloud info omp-cloud");
 		expect(JSON.stringify(info.c)).toContain("1 running · 2 paused");
-		expect(JSON.stringify(delegated.c)).toContain("AddGreet");
-		expect(JSON.stringify(delegated.c)).toContain("read-only");
 
 		r.planning = true;
 		r.w.settings = [{ key: "git.push", value: "auto" }, { key: "vm.packages", value: ["nodejs"] }];
@@ -1923,15 +1934,17 @@ describe("views of a result", () => {
 
 		const sent = viewOf(await call(r, { op: "send", thread: ID, text: "hello" }));
 		expect(headText(sent)).toBe(`Cloud send ${ID} turn 2`);
+		expect(rowsOf(sent).map(a => a.key)).toEqual([ID]);
 		expect(viewNodes(sent).some(n => n.k === "kv")).toBe(true);
 
 		const stopped = viewOf(await call(r, { op: "stop", thread: ID }));
 		expect(headText(stopped)).toBe("Cloud stop 1 thread");
+		expect(rowsOf(stopped).map(a => a.p?.status)).toEqual(["aborted"]);
 		expect(JSON.stringify(stopped.c)).toContain("stopped the running turn · cancelled 2 queued turns");
 
 		const pull = viewOf(await call(r, { op: "pull", thread: ID }));
 		expect(headText(pull)).toBe(`Cloud pull ${ID} fetch`);
-
+		expect(rowsOf(pull).map(a => a.key)).toEqual([ID]);
 		r.w.turnText = (t, q) => ({ turn: t, part: "reply", total: 11, offset: q.offset ?? 0, text: "hello *you*", next: null });
 		const read = viewOf(await call(r, { op: "read", thread: ID }));
 		expect(viewNodes(read).find(n => n.k === "md")?.p).toMatchObject({ text: "hello *you*" });
@@ -1974,7 +1987,10 @@ describe("views of a result", () => {
 	test("the call view shows while the call runs and hands over to the result view; a progress update keeps the call view", () => {
 		const delegating = renderCall({ op: "delegate", tasks: [{ task: "do a thing" }, { task: "do another" }] }, PARTIAL);
 		expect(headText(delegating && tree(delegating))).toBe("Cloud delegate 2 tasks");
-		expect(JSON.stringify(delegating && tree(delegating).c)).toContain("do a thing");
+		expect(viewNodes(delegating && tree(delegating)).filter(n => n.k === "agent").map(a => a.p)).toEqual([
+			expect.objectContaining({ name: "DoAThing", task: "do a thing", status: "pending" }),
+			expect.objectContaining({ name: "DoAnother", task: "do another", status: "pending" }),
+		]);
 		const head = (args: unknown): string => {
 			const built = renderCall(args, PARTIAL);
 			return headText(built && tree(built));

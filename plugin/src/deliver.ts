@@ -9,7 +9,7 @@
  */
 
 import type { TerminalNotification } from "@oh-my-pi/pi-tui/driver/notify";
-import { CARD_TYPE, CARD_VERSION, asCard, cardContent, cardEvents, DETAILS_REPLY_MAX, noticeCard, QUESTIONS, questionCard, threadLabel, type CardDetails, type LaunchCard, type NoticeCard, type TurnCard } from "./cards";
+import { CARD_TYPE, CARD_VERSION, asCard, cardContent, cardEvents, DETAILS_REPLY_MAX, noticeCard, QUESTIONS, questionCard, threadLabel, type CardDetails, type LaunchCard, type NoticeCard, type TurnCard, type TurnStats } from "./cards";
 import type { DeliverMode } from "./config";
 import { clip, controlFree, spanBetween, threadHeading, turnCost } from "./format";
 import { isRecord } from "./guards";
@@ -98,6 +98,7 @@ export function launchCard(args: { origin: ThreadOrigin; thread: string; name: s
 		prompt: args.prompt,
 		repo: { ...s.repo, branch: threadBranch(args.thread) },
 		scratch: s.scratch,
+		...(s.readOnly ? { readOnly: true } : {}),
 		commits: s.commits,
 		base: s.base,
 		wip: s.wip,
@@ -124,6 +125,20 @@ export interface TrayOptions {
 	/** Whether omp's own setting for this kind of notice (`completion.notify`, `error.notify`, `ask.notify`) is on; absent allows all. */
 	allow?: (type: "completion" | "error" | "ask") => boolean;
 	now?: () => number;
+}
+
+/** What a finished turn used, for its card's stats strip: tokens count input, output and cache writes, as omp's own subagent stats do; the run time is from its start (else its queueing) to its end. */
+function turnStats(turn: ThreadTurn): TurnStats {
+	const u = turn.usage;
+	const ms = Date.parse(turn.completedAt) - Date.parse(turn.startedAt || turn.queuedAt);
+	return {
+		requests: turn.requests,
+		tools: turn.tools,
+		tokens: u ? u.inputTokens + u.outputTokens + u.cacheWriteTokens : 0,
+		cost: u?.cost ?? 0,
+		...(turn.context ? { context: { tokens: turn.context.tokens, window: turn.context.window } } : {}),
+		...(Number.isFinite(ms) && ms >= 0 ? { ms } : {}),
+	};
 }
 
 /** The first non-empty line of `text`, control-free, cut for a notification body. */
@@ -211,6 +226,7 @@ export class Deliverer implements WatchSink {
 			reply: turn.reply.slice(0, DETAILS_REPLY_MAX),
 			error: turn.error,
 			events: cardEvents(events),
+			stats: turnStats(turn),
 		};
 	}
 

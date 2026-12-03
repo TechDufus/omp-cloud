@@ -29,6 +29,7 @@ import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import type { AgentProgress, StructuredSubagentOutput } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
+import { isThinkingLevel, LIVE_AGENTS } from "./agent-node";
 import { turnPayload } from "./cloud-agents";
 import { CloudChildren, freeId, isChildEvent } from "./cloud-children";
 import { cloudJobId, cloudJobLiveWidget, cloudJobStage } from "./cloud-job";
@@ -163,6 +164,17 @@ function endStage(turn: ThreadTurn, detail: ThreadDetail): string {
 	if (turn.state === "cancelled") return "stopped";
 	if (turn.state === "failed") return clip(turn.error || detail.error || "failed", STAGE_MAX);
 	return clip(turn.title || detail.title || "done", STAGE_MAX);
+}
+
+/**
+ * When the job's turn began on the service: its `startedAt`, else its `queuedAt`, else when this session registered the job.
+ * A session that follows a thread mid-turn (a restart, `/cloud watch`) registers the job late, so the job's own clock would
+ * read short; the agent's run time counts from the turn.
+ */
+function turnStart(live: Live, detail: ThreadDetail): number {
+	const turn = detail.turns.find(t => t.id === live.turn);
+	const at = Date.parse(turn?.startedAt || turn?.queuedAt || "");
+	return Number.isFinite(at) ? Math.min(at, live.startedAt) : live.startedAt;
 }
 
 /** Registers, feeds and settles the jobs of the threads a session follows. One instance per watcher. */
@@ -455,11 +467,13 @@ export class CloudJobs {
 		live.outcome.reject(new Error("cancelled"));
 	}
 
-	/** The job leaves the live set, and its row leaves the Subagents strip (once) with the outcome of its turn. */
+	/** The job leaves the live set, and its row leaves the Subagents strip (once) with the outcome of its turn. Its last progress stays in {@link LIVE_AGENTS}, settled, so the thread's rows keep the turn's stats. */
 	#end(live: Live, status: "completed" | "failed" | "aborted" = "aborted"): void {
 		if (this.#live.get(live.thread) === live) this.#live.delete(live.thread);
 		if (live.ended) return;
 		live.ended = true;
+		const last = LIVE_AGENTS.progress(live.thread);
+		if (last?.status === "running") LIVE_AGENTS.setProgress(live.thread, { ...last, status, currentTool: undefined, currentToolStartMs: undefined });
 		this.#lifecycle(live, status);
 	}
 
@@ -488,6 +502,7 @@ export class CloudJobs {
 		live.stage = stage;
 		this.#publish(live, cloudJobLiveWidget(thread, this.#now(), stage, live.id));
 		const progress = this.#progress(live, detail, stage, metrics);
+		LIVE_AGENTS.setProgress(live.thread, progress);
 		this.#emit(TASK_SUBAGENT_PROGRESS_CHANNEL, { index: 0, agent: SUBAGENT_ROLE, agentSource: "user", task: live.task, assignment: live.task, progress, detached: true });
 		const output = [...live.recent.slice(-OUTPUT_NOTES), ...this.#activity(live)].slice(-OUTPUT_LINES);
 		void live.report(this.#tail(live, detail, stage), { progress: [progress], output: output.join("\n") });
@@ -544,8 +559,9 @@ export class CloudJobs {
 			tokens: m ? m.usage.inputTokens + m.usage.outputTokens + m.usage.cacheWriteTokens : 0,
 			...(m?.context ? { contextTokens: m.context.tokens, ...(m.context.window > 0 ? { contextWindow: m.context.window } : {}) } : {}),
 			cost: m?.usage.cost ?? 0,
-			durationMs: Math.max(0, this.#now() - live.startedAt),
+			durationMs: Math.max(0, this.#now() - turnStart(live, detail)),
 			...(detail.model === "" ? {} : { resolvedModel: detail.model }),
+			...(isThinkingLevel(detail.thinking) ? { resolvedThinkingLevel: detail.thinking } : {}),
 			stage,
 			watch: WATCH_HINT,
 		};

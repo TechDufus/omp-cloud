@@ -31,6 +31,7 @@
 
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, type AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { JobWidgetBlock, JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
+import { LIVE_AGENTS, type LiveChild } from "./agent-node";
 import { contextMeterThresholds } from "./cloud-job";
 import { clip, formatCost, formatDuration, formatTokens } from "./format";
 import { eventPayload, isRecord } from "./guards";
@@ -105,6 +106,10 @@ interface Child {
 	/** Why this module is cancelling the row (the child ended as cancelled, or the thread is no longer followed): the cancel is not a user's. */
 	ending: string | undefined;
 	startedAt: number;
+	/** The agent id of the subagent child that started it; "" when the cloud agent did. */
+	parent: string;
+	/** How it ended, and when; undefined while it runs or when it ended without saying. */
+	result: { status: "completed" | "failed" | "cancelled"; error: string; at: number } | undefined;
 }
 
 interface ThreadChildren {
@@ -196,12 +201,16 @@ export class CloudChildren {
 		if (!p || key === "") return;
 		switch (e.kind) {
 			case "child_start":
-				return this.#start(t, owner, key, p, e);
+				this.#start(t, owner, key, p, e);
+				break;
 			case "child_progress":
-				return this.#progress(t, key, p);
+				this.#progress(t, key, p);
+				break;
 			case "child_end":
-				return this.#end(t, key, p);
+				this.#end(t, key, p);
+				break;
 		}
+		this.#mirror(thread, t.children.values());
 	}
 
 	/** Registers the children of `thread` that omp's own cleanup ended while they ran, or that found the manager full or absent. */
@@ -218,6 +227,7 @@ export class CloudChildren {
 			child.ended = true;
 			this.#cancel(child);
 		}
+		LIVE_AGENTS.setChildren(thread, []);
 	}
 
 	releaseAll(): void {
@@ -230,6 +240,31 @@ export class CloudChildren {
 		if (!t) return;
 		this.#threads.delete(thread);
 		for (const child of t.children.values()) if (!child.ended) this.#settle(child, "failed", message, 0);
+		this.#mirror(thread, t.children.values());
+	}
+
+	/** Hands the thread's children to {@link LIVE_AGENTS}, where the thread's agent rows nest them. */
+	#mirror(thread: string, children: Iterable<Child>): void {
+		const now = this.#opts.now();
+		const out: LiveChild[] = [];
+		for (const c of children) {
+			const p = c.progress;
+			const r = c.result;
+			out.push({
+				key: c.key,
+				kind: c.kind,
+				agent: c.agent,
+				label: c.label,
+				description: c.description,
+				parent: c.parent,
+				status: r === undefined ? (c.ended ? "aborted" : "running") : r.status === "completed" ? "done" : r.status === "failed" ? "failed" : "aborted",
+				startedAt: c.startedAt,
+				...(r === undefined ? (c.ended ? { endedAt: now } : {}) : { endedAt: r.at }),
+				...(r?.error ? { error: r.error } : {}),
+				...(p ? { progress: { tools: p.tools, requests: p.requests, tokens: p.tokens, cost: p.cost, tool: p.tool, intent: p.intent, args: p.args, stage: p.stage, ...(p.context ? { context: p.context } : {}) } } : {}),
+			});
+		}
+		LIVE_AGENTS.setChildren(thread, out);
 	}
 
 	#start(t: ThreadChildren, owner: string, key: string, p: Record<string, unknown>, e: ThreadEvent): void {
@@ -256,6 +291,8 @@ export class CloudChildren {
 			ended: false,
 			ending: undefined,
 			startedAt: Number.isFinite(startedAt) ? startedAt : this.#opts.now(),
+			parent,
+			result: undefined,
 		};
 		t.children.delete(key);
 		t.children.set(key, child);
@@ -295,6 +332,7 @@ export class CloudChildren {
 
 	/** The child ended: its row gets its last view and settles with `status`. A child with no row has nothing to settle. */
 	#settle(child: Child, status: "completed" | "failed" | "cancelled", error: string, ms: number): void {
+		child.result = { status, error, at: ms > 0 ? child.startedAt + ms : this.#opts.now() };
 		child.ended = true;
 		const outcome = child.outcome;
 		if (child.local === undefined || !outcome) return;
