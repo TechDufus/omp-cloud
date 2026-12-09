@@ -700,9 +700,9 @@ export class Cloud implements CardActions, ToolCloud {
 	}
 
 	/**
-	 * `/cloud show` and the Show button: a thread whose latest turn finished, with no question waiting and no failure of its own,
-	 * gets the turn's card (the agent row omp draws for its own subagents, with its buttons), as the hub's Open posts it; any
-	 * other (no finished turn yet, a question waiting, the thread itself failed) gets the thread's summary card.
+	 * `/cloud show` and a launch card's Show button: a thread whose latest turn finished, with no question waiting and no failure
+	 * of its own, gets the turn's card unfolded (the agent row omp draws for its own subagents, with its buttons), as the hub's
+	 * Open posts it; any other (no finished turn yet, a question waiting, the thread itself failed) gets the thread's summary card.
 	 */
 	#showThread(ctx: Host, t: ThreadDetail): void {
 		const latest = [...t.turns].reverse().find(x => x.state === "done" || x.state === "failed");

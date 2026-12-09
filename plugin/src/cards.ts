@@ -150,6 +150,8 @@ export interface TurnCard extends ThreadCardBase {
 	events: { kind: string; text: string }[];
 	/** The turn's numbers for the agent row's stats strip. Absent on cards of older plugins: their head shows `duration` and `cost` as written. */
 	stats?: TurnStats;
+	/** Opened on demand (hub `Open`, `/cloud show`, a launch card's `Show`): starts unfolded so its reply shows at once. */
+	open?: true;
 }
 
 /** What a finished turn used, as a turn card keeps it. */
@@ -1113,14 +1115,13 @@ type ThreadCard = LaunchCard | TurnCard | QuestionCard | UpdateCard;
 function cardButtons(d: ThreadCard): CardButton[] {
 	const short = d.thread.slice(-6);
 	const reply = (tone?: "accent"): CardButton => ({ act: { kind: "reply" }, label: "Respond", title: `/cloud send ${short} <message>`, ...(tone ? { tone } : {}) });
-	const show: CardButton = { act: { kind: "show" }, label: "Show", title: `/cloud show ${short}` };
 	switch (d.kind) {
 		case "launch":
-			return [reply(), show, { act: { kind: "stop" }, label: "Stop", title: `/cloud stop ${short}` }];
+			return [reply(), { act: { kind: "show" }, label: "Show", title: `/cloud show ${short}` }, { act: { kind: "stop" }, label: "Stop", title: `/cloud stop ${short}` }];
 		case "turn":
 			return d.state === "done"
-				? [reply("accent"), { act: { kind: "pull" }, label: "Pull", title: `/cloud pull ${short}` }, { act: { kind: "resume" }, label: "Resume", title: `/cloud resume ${short}` }, show]
-				: [reply(), show];
+				? [reply("accent"), { act: { kind: "pull" }, label: "Pull", title: `/cloud pull ${short}` }, { act: { kind: "resume" }, label: "Resume", title: `/cloud resume ${short}` }]
+				: [reply()];
 		case "question":
 			// The options are list items of the card ({@link questionNode}); the bar keeps what a list cannot take, free text and multi-choice answers.
 			return [{ act: { kind: "answer-other", question: `${d.turn}:${d.questionId}` }, label: d.options.length > 0 && !d.multi ? "Other…" : "Answer…", title: `/cloud answer ${short} <text>` }];
@@ -1466,13 +1467,17 @@ function threadBody(d: ThreadCard, expanded: boolean, actions: CardActions): UiN
  * state) when the ledgers say something new of this card ({@link threadSignature}), which is how a question settles and a
  * hand-off follows its thread without anyone re-rendering the message. A click on a button runs its act on the card's thread.
  * Tern spaces the card from its bar; a terminal stacks them, and the commands its buttons run, tight.
+ *
+ * An on-demand opened turn card (`localFold`) keeps its own fold signal so it can start unfolded and still collapse when
+ * the host's own expansion starts false; the next host expansion change (`Ctrl+O`) rebuilds the card and supersedes it.
  */
-function threadCard(d: ThreadCard, expanded: boolean, actions: CardActions): UiNode {
+function threadCard(d: ThreadCard, expanded: boolean, actions: CardActions, localFold = false): UiNode {
 	const seen = computed(() => threadSignature(d));
+	const open = localFold ? signal(expanded) : undefined;
 	return col(
 		() => {
 			seen();
-			const parts = threadBody(d, expanded, actions);
+			const parts = threadBody(d, open ? open() : expanded, actions);
 			return col(parts, { role: "omp.cloud.card", gap: nativeRendering() ? "xs" : "none" });
 		},
 		undefined,
@@ -1482,6 +1487,7 @@ function threadCard(d: ThreadCard, expanded: boolean, actions: CardActions): UiN
 				const parsed = parseAct(act);
 				if (parsed) actions.run(d.thread, parsed);
 			},
+			...(open ? { onToggle: collapsed => open.set(!collapsed) } : {}),
 		},
 	);
 }
@@ -1492,6 +1498,7 @@ function threadCard(d: ThreadCard, expanded: boolean, actions: CardActions): UiN
  * so each call builds a whole tree; node keys keep a card's state in Tern across the rebuild.
  */
 export function cardRenderer(actions: CardActions): MessageRenderer {
+	const seen = new WeakSet<object>();
 	return (message, options) => {
 		const d = asCard(message.details);
 		if (!d) return undefined;
@@ -1499,8 +1506,12 @@ export function cardRenderer(actions: CardActions): MessageRenderer {
 			case "launch":
 			case "turn":
 			case "question":
-			case "update":
-				return threadCard(d, options.expanded, actions);
+			case "update": {
+				const opened = d.kind === "turn" && d.open === true;
+				const startOpen = opened && !seen.has(message);
+				if (opened) seen.add(message);
+				return threadCard(d, options.expanded || startOpen, actions, opened);
+			}
 			case "inventory":
 				return nativeInventory(d);
 			case "login":

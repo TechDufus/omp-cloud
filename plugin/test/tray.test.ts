@@ -416,6 +416,7 @@ describe("delivery by origin and setting", () => {
 		d.turn(host.host, finished(), turn(2), []);
 		expect(inbox.entries).toHaveLength(1);
 		expect(pi.sent).toHaveLength(1);
+		expect(pi.sent[0]?.message.details).not.toHaveProperty("open");
 	});
 
 	test("turns that are not finished and the hub's open post nothing into the inbox", () => {
@@ -428,7 +429,7 @@ describe("delivery by origin and setting", () => {
 		d.open(host.host, working(), turn(2, { state: "running" }));
 		expect(pi.sent).toHaveLength(1);
 		expect(pi.sent[0]?.options).toEqual({ triggerTurn: false });
-		expect((pi.sent[0]?.message.details as CardDetails).kind).toBe("turn");
+		expect(pi.sent[0]?.message.details).toMatchObject({ kind: "turn", open: true });
 	});
 
 	test("opening a card never wakes the model, even for a thread the model delegated", () => {
@@ -473,7 +474,7 @@ describe("the hub's open key", () => {
 		expect(opened).toEqual([{ overlay: true }]);
 		expect(r.pi.sent).toHaveLength(1);
 		const card = r.pi.sent[0]?.message.details as CardDetails;
-		expect(card).toMatchObject({ kind: "turn", thread: ID, turn: 1, state: "done", reply: "All done.\nSee the tests." });
+		expect(card).toMatchObject({ kind: "turn", thread: ID, turn: 1, state: "done", open: true, reply: "All done.\nSee the tests." });
 		expect(r.pi.sent[0]?.options).toEqual({ triggerTurn: false });
 		expect(r.host.status.at(-1)).toBeUndefined();
 	});

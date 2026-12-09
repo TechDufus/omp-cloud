@@ -21,13 +21,14 @@ Editors that host Agent Client Protocol agents can run cloud agents: `omp-cloud 
 ### Changed
 
 - **The release binary is about 30 MB larger.** It now carries the code that hands a workspace off, for `omp-cloud acp`. Nothing changes for the service.
-- **Cloud agents look like omp's own subagents.** The hand-off and result cards, the `cloud` tool's cards and the hub draw each thread as omp draws a native subagent: the model with its thinking level, the call it is making now with its intent and a running clock, its tools, requests, tokens, context, cost and run time, badges such as `needs you`, `read-only` and `PR #n`, the task on hover, and the subagents it started nested under it. They follow the running turn live, in Tern and in a plain terminal; the Respond, Pull, Resume and Show buttons stay under each card.
+- **Cloud agents look like omp's own subagents.** The hand-off and result cards, the `cloud` tool's cards and the hub draw each thread as omp draws a native subagent: the model with its thinking level, the call it is making now with its intent and a running clock, its tools, requests, tokens, context, cost and run time, badges such as `needs you`, `read-only` and `PR #n`, the task on hover, and the subagents it started nested under it. They follow the running turn live, in Tern and in a plain terminal; the action buttons stay under each card.
 
 ### Fixed
 
 - **The plugin loads in omp 19.3.** It failed at startup with `omp-cloud could not load in omp 19.3.0 (… imports "@oh-my-pi/pi-tui/native/describe", which omp no longer provides …)`. Cards, the `/cloud` hub, the pairing view, the live widget, cloud job tiles and the `cloud` tool's cards are now drawn with omp's new UI, in Tern and in a plain terminal.
 - **An agent the model starts returns its own result again when the owner's omp runs an advisor.** With `advisor.enabled` in the shipped omp settings, the advisor's review arrived after the agent's final message and woke it, so the result the model got was the agent's answer to the review (such as `Nothing more to change: …`). Cloud agents the model starts now run without an advisor, as omp's own subagents do; threads you start with `/cloud` keep your setting.
 - **A delegated agent's row names its task.** The `cloud` tool's delegate card showed the first heading of a task written in sections, such as `# Target`; it now shows the thread's name.
+- **Opening a thread's result unfolds it, and finished turn cards no longer carry a duplicate Show button.** Hub Open (`o`), `/cloud show` and a launch card's Show button now open the turn card unfolded so its reply shows at once, and the redundant Show button that re-posted identical turn cards is gone from finished and failed turn cards.
 
 ## 0.9.1 (2026-11-16)
 
