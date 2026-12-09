@@ -201,7 +201,7 @@ export class Deliverer implements WatchSink {
 	}
 
 	/** The finished turn as the card the transcript shows. */
-	#turnCard(host: Host, thread: ThreadDetail, turn: ThreadTurn & { state: "done" | "failed" }, events: ThreadEvent[]): TurnCard {
+	#turnCard(host: Host, thread: ThreadDetail, turn: ThreadTurn & { state: "done" | "failed" }, events: ThreadEvent[], open = false): TurnCard {
 		return {
 			v: CARD_VERSION,
 			kind: "turn",
@@ -227,6 +227,7 @@ export class Deliverer implements WatchSink {
 			error: turn.error,
 			events: cardEvents(events),
 			stats: turnStats(turn),
+			...(open ? { open: true } : {}),
 		};
 	}
 
@@ -269,10 +270,10 @@ export class Deliverer implements WatchSink {
 		this.post(host, this.#turnCard(host, thread, { ...turn, state: turn.state }, events));
 	}
 
-	/** The hub's `o`: the turn's card in the transcript on demand, with its buttons; it never wakes the model. */
+	/** The hub's `o` and `/cloud show`: the turn's card in the transcript on demand, unfolded so its reply shows at once, with its buttons; it never wakes the model. */
 	open(host: Host, thread: ThreadDetail, turn: ThreadTurn): void {
 		if (turn.state !== "done" && turn.state !== "failed") return;
-		this.post(host, this.#turnCard(host, thread, { ...turn, state: turn.state }, []), { wakes: false });
+		this.post(host, this.#turnCard(host, thread, { ...turn, state: turn.state }, [], true), { wakes: false });
 	}
 
 	/** Settles the question cards of `thread` from what its turns say about their questions. */

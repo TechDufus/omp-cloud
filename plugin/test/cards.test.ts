@@ -1216,14 +1216,14 @@ describe("buttons on hand-off, result and question cards", () => {
 		expect(b.map(x => x.key)).toEqual(["reply", "show", "stop"]);
 	});
 
-	test("a finished turn: Respond is the accent action, then Pull, Resume and Show; a failed turn offers Respond and Show", () => {
+	test("a finished turn: Respond is the accent action, then Pull and Resume; a failed turn offers Respond", () => {
 		tern();
 		const done = buttons(render(turnCard()));
-		expect(done.map(x => x.label)).toEqual(["Respond", "Pull", "Resume", "Show"]);
-		expect(done.map(x => x.tone)).toEqual(["accent", undefined, undefined, undefined]);
-		expect(done.map(x => x.title)).toEqual([`/cloud send ${short} <message>`, `/cloud pull ${short}`, `/cloud resume ${short}`, `/cloud show ${short}`]);
+		expect(done.map(x => x.label)).toEqual(["Respond", "Pull", "Resume"]);
+		expect(done.map(x => x.tone)).toEqual(["accent", undefined, undefined]);
+		expect(done.map(x => x.title)).toEqual([`/cloud send ${short} <message>`, `/cloud pull ${short}`, `/cloud resume ${short}`]);
 		const failed = buttons(render(turnCard({ state: "failed", error: "stopped by owner" })));
-		expect(failed.map(x => x.act)).toEqual(["reply", "show"]);
+		expect(failed.map(x => x.act)).toEqual(["reply"]);
 		expect(failed.every(x => x.tone === undefined)).toBe(true);
 	});
 
@@ -1231,9 +1231,9 @@ describe("buttons on hand-off, result and question cards", () => {
 		terminal();
 		const turn = render(turnCard());
 		const text = paint(turn, 100).join("\n");
-		expect(text).toContain("[ Respond ] [ Pull ] [ Resume ] [ Show ]");
-		for (const command of [`/cloud send ${short} <message>`, `/cloud pull ${short}`, `/cloud resume ${short}`, `/cloud show ${short}`]) expect(text).toContain(command);
-		expect(renderBlock(turn, 100, { theme: PLAIN_THEME }).hits?.map(h => h.act)).toEqual(["reply", "pull", "resume", "show"]);
+		expect(text).toContain("[ Respond ] [ Pull ] [ Resume ]");
+		for (const command of [`/cloud send ${short} <message>`, `/cloud pull ${short}`, `/cloud resume ${short}`]) expect(text).toContain(command);
+		expect(renderBlock(turn, 100, { theme: PLAIN_THEME }).hits?.map(h => h.act)).toEqual(["reply", "pull", "resume"]);
 		expect(paint(render(launch()), 120).join("\n")).toContain(`/cloud watch ${short}`);
 		expect(paint(render(question()), 100).join("\n")).toContain(`/cloud answer ${short}`);
 		expect(paint(render(question({ options: [], recommended: null })), 100).join("\n")).toContain(`/cloud answer ${short} <text>`);
@@ -1755,16 +1755,61 @@ describe("buttons on hand-off, result and question cards", () => {
 		expect(folds).toEqual([true]);
 	});
 
+	test("an opened turn card starts unfolded, collapses and re-expands locally, and yields to the host's next expand toggle", () => {
+		const folds = (root: UiNode) => walk(tree(root)).flatMap(n => (n.p?.collapsible === true ? [n.p.collapsed] : []));
+		const draw = cardRenderer(actions);
+		const msg = message(turnCard({ open: true, events: [] }));
+
+		tern();
+		const hostFolds: boolean[] = [];
+		const first = draw(msg, { expanded: false }, theme) as UiNode;
+		expect(folds(first)).toEqual([false, false]);
+		const host = col(first, {}, undefined, { onToggle: collapsed => void hostFolds.push(collapsed) });
+		const tool = () => {
+			const node = nodes(host).find(n => n.kind === "tool");
+			if (!node) throw new Error("no card");
+			return node;
+		};
+		const agent = nodes(host).find(n => n.kind === "agent");
+		if (!agent) throw new Error("no agent");
+		const beforeKeys = walk(tree(first)).map(n => n.key);
+		// Folding the inner agent row stays in the agent, leaving the outer card untouched.
+		deliver(host, agent, { type: "toggle", key: `card/${ID}`, collapsed: true });
+		expect(folds(first)).toEqual([false, false]);
+		expect(hostFolds).toEqual([]);
+		// Folding the outer tool card updates the card locally (instead of bubbling a no-op to a host already at expanded: false).
+		deliver(host, tool(), { type: "toggle", key: "card", collapsed: true });
+		expect(folds(first)).toEqual([true, true]);
+		expect(walk(tree(first)).map(n => n.key)).toEqual(beforeKeys);
+		expect(hostFolds).toEqual([]);
+		// Clicking the header again expands it back.
+		deliver(host, tool(), { type: "toggle", key: "card", collapsed: false });
+		expect(folds(first)).toEqual([false, false]);
+
+		// A plain terminal also paints the reply immediately on first render without Ctrl+O.
+		terminal();
+		expect(paint(renderCard(turnCard({ open: true, events: [] })), 100).join("\n")).toContain("Done.");
+
+		// Once the host flips expansion globally (Ctrl+O on, then off), the card follows the host.
+		tern();
+		expect(folds(draw(msg, { expanded: true }, theme) as UiNode)).toEqual([false, false]);
+		expect(folds(draw(msg, { expanded: false }, theme) as UiNode)).toEqual([true, true]);
+	});
+
 	test("a click runs its act on the card's thread; unknown acts, other events and extra parts are ignored", () => {
 		tern();
 		runs.length = 0;
 		const turn = render(turnCard());
-		for (const act of ["reply", "pull", "resume", "show"]) click(turn, act);
+		for (const act of ["reply", "pull", "resume"]) click(turn, act);
+		const handed = render(launch());
+		for (const act of ["reply", "show", "stop"]) click(handed, act);
 		expect(runs).toEqual([
 			[ID, { kind: "reply" }],
 			[ID, { kind: "pull" }],
 			[ID, { kind: "resume" }],
+			[ID, { kind: "reply" }],
 			[ID, { kind: "show" }],
+			[ID, { kind: "stop" }],
 		]);
 		runs.length = 0;
 		const ask = render(question());
