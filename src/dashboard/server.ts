@@ -5,7 +5,7 @@ import type { App } from "../server/app";
 import { tokenMatches } from "../server/auth";
 import { DASHBOARD_LINKS_PATH } from "../server/dashboard-routes";
 import { isPreviewPath } from "../server/preview";
-import { checkRequest, type GuardPolicy, guardPolicy, sessionCaller } from "./guard";
+import { checkRequest, guardPolicy, sessionCaller } from "./guard";
 import { AttemptLimiter, type DashboardSessions, sessionIdOf } from "./session";
 
 /** A sign-in body: one short JSON object. */
@@ -72,7 +72,7 @@ async function readCredential(req: Request): Promise<{ code: string } | { token:
 export function createDashboardServer(options: DashboardServerOptions): DashboardServer {
 	const { app, apiTokenSha256, sessions } = options;
 	const limiter = new AttemptLimiter(MAX_FAILED_SIGN_INS, SIGN_IN_WINDOW_MS, options.now);
-	let policy: { port: number; value: GuardPolicy } | undefined;
+	const policy = guardPolicy(options.url);
 
 	async function signIn(req: Request): Promise<Response> {
 		if (limiter.blocked()) return failure(429, "too many failed sign-ins", { "Retry-After": String(limiter.retryAfterSeconds()) });
@@ -105,12 +105,10 @@ export function createDashboardServer(options: DashboardServerOptions): Dashboar
 	}
 
 	async function handle(req: Request, server: Server<undefined> | undefined): Promise<Response> {
-		const port = server?.port ?? options.port;
-		if (policy?.port !== port) policy = { port, value: guardPolicy(port, options.url) };
 		const pathname = new URL(req.url).pathname;
 		const isSession = pathname === "/session";
 		if (!isSession && !pathname.startsWith("/api/")) return failure(404, "not found");
-		const refusal = checkRequest(req, policy.value);
+		const refusal = checkRequest(req, policy);
 		if (refusal !== null) return refusal;
 		if (isSession) return req.method === "POST" ? signIn(req) : session(req);
 		// Links are minted only through the bearer listener.

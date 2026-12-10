@@ -4,6 +4,7 @@ import { getSession, getWhoami, onUnauthorized, signIn, signOut, type Whoami } f
 import { App } from "./app/App";
 import { messageOf } from "./app/query";
 import { SessionProvider } from "./app/session";
+import { resolveStartupSession, signInCodeFromHash } from "./app/startup";
 import { pendingUpdateVersion } from "./app/update-context";
 import { type Live, startLive } from "./live";
 import { SignIn } from "./pages/SignIn";
@@ -53,29 +54,24 @@ if (window.top === window.self) {
 		);
 	};
 
-	/** Signs in from the one-time code in the URL fragment, if any, then shows the dashboard or the sign-in form. */
+	/** Signs in from the one-time code in the URL fragment only when not already signed in, then shows the dashboard or sign-in form. */
 	const start = async (): Promise<void> => {
-		let notice = "";
-		// Fragment routes start with "/"; anything else is a sign-in code.
-		const code = window.location.hash.slice(1);
-		if (code !== "" && !code.startsWith("/")) {
-			// The code is single use, but keep it out of history and the address bar before anything else happens.
+		const code = signInCodeFromHash(window.location.hash);
+		if (code !== "") {
+			// Keep the code out of history and the address bar before anything else happens.
 			window.history.replaceState(null, "", window.location.pathname + window.location.search);
-			try {
-				await signIn({ code });
-			} catch (error) {
-				notice = `The sign-in link was not accepted (${messageOf(error)}). Ask for a new one.`;
-			}
+		}
+		const outcome = await resolveStartupSession(code, { getSession, signIn });
+		if (outcome.kind === "sign-in") {
+			showSignIn(outcome.notice);
+			return;
 		}
 		try {
-			const current = await getSession();
-			if (current === null) showSignIn(notice);
-			else startSession(current.user, await getWhoami());
+			startSession(outcome.user, await getWhoami());
 		} catch (error) {
 			showSignIn(`Cannot reach the service: ${messageOf(error)}`);
 		}
 	};
-
 	onUnauthorized(() => showSignIn(endedNotice("Your session ended. Sign in again.")));
 	void start();
 }

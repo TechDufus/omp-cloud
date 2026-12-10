@@ -5,8 +5,7 @@ import { checkRequest, DASHBOARD_HEADER, guardPolicy, sessionCaller } from "./gu
 import { DashboardSessions, SESSION_COOKIE } from "./session";
 
 const PORT = 8081;
-const policy = guardPolicy(PORT);
-
+const policy = guardPolicy();
 /** A request to the dashboard listener as its own page would send it; `headers` override or (with `null`) drop. */
 function request(method: string, headers: Record<string, string | null> = {}): Request {
 	const merged: Record<string, string | null> = { host: `127.0.0.1:${PORT}`, ...headers };
@@ -34,12 +33,13 @@ describe("checkRequest", () => {
 		expect(await refusal(request("HEAD"))).toBeNull();
 	});
 
-	test.each(["127.0.0.1", "localhost", "[::1]"])("loopback host %s with the listen port is accepted", async host => {
+	test.each(["127.0.0.1", "localhost", "[::1]"])("loopback host %s with any valid port is accepted", async host => {
 		expect(await refusal(request("GET", { host: `${host}:${PORT}` }))).toBeNull();
 		expect(await refusal(request("GET", { host: `${host.toUpperCase()}:${PORT}` }))).toBeNull();
+		expect(await refusal(request("GET", { host: `${host}:56427`, origin: `http://${host}:56427` }))).toBeNull();
 	});
 
-	test.each([null, "evil.example", "evil.example:8081", "127.0.0.1", "127.0.0.1:8080", "localhost.evil.example:8081"])(
+	test.each([null, "evil.example", "evil.example:8081", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536", "localhost.evil.example:8081"])(
 		"host %p is refused with 421 (DNS rebinding)",
 		async host => {
 			expect(await refusal(request("GET", { host }))).toEqual({ status: 421, error: "unexpected host" });
@@ -80,7 +80,7 @@ describe("checkRequest", () => {
 	});
 
 	test("a configured url adds its host and origin", async () => {
-		const withUrl = guardPolicy(PORT, "https://omp.lan");
+		const withUrl = guardPolicy("https://omp.lan");
 		expect(await refusal(request("GET", { host: "omp.lan", origin: "https://omp.lan" }), withUrl)).toBeNull();
 		expect(await refusal(request("GET", { host: "omp.lan", origin: "http://omp.lan" }), withUrl)).not.toBeNull();
 		expect(await refusal(request("GET", { host: "omp.lan" }))).toEqual({ status: 421, error: "unexpected host" });

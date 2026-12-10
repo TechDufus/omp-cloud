@@ -118,18 +118,20 @@ function statusOf(response: string): number {
 }
 
 describe("request guard", () => {
-	test("a foreign Host is refused with 421, even for a signed-in browser", async () => {
+	test("a foreign or portless Host is refused with 421, even for a signed-in browser; loopback proxies on another port pass", async () => {
 		const f = start();
 		const cookie = await signIn(f);
-		for (const host of ["evil.test", `evil.test:${f.port}`, `127.0.0.1:${f.port + 1}`]) {
+		for (const host of ["evil.test", `evil.test:${f.port}`, `localhost.evil.test:${f.port}`, "127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536"]) {
 			const res = await fetch(`${f.origin}/api/v1/threads`, { headers: { Host: host, Cookie: cookie } });
 			expect(res.status).toBe(421);
 			expect(await res.json()).toEqual({ error: "unexpected host" });
 		}
 		expect(seen).toEqual([]);
-		// localhost with the right port is ours.
-		const res = await fetch(`${f.origin}/session`, { headers: { Host: `LocalHost:${f.port}`, Cookie: cookie } });
-		expect(res.status).toBe(200);
+		// Loopback with the listen port or a loopback proxy's ephemeral port (Tern Remote, SSH forward) is accepted.
+		for (const host of [`LocalHost:${f.port}`, `127.0.0.1:${f.port + 1}`, `[::1]:${f.port + 1}`]) {
+			const res = await fetch(`${f.origin}/session`, { headers: { Host: host, Cookie: cookie } });
+			expect(res.status).toBe(200);
+		}
 	});
 
 	test("Sec-Fetch-Site: only same-origin and none pass", async () => {
@@ -144,9 +146,9 @@ describe("request guard", () => {
 		}
 	});
 
-	test("a foreign Origin is refused; the listener's own origin passes", async () => {
+	test("a foreign or mismatched Origin is refused; an Origin matching the loopback Host passes", async () => {
 		const f = start();
-		for (const origin of ["http://evil.test", `http://127.0.0.1:${f.port + 1}`, "null", "not a url"]) {
+		for (const origin of ["http://evil.test", `http://127.0.0.1:${f.port + 1}`, `https://127.0.0.1:${f.port}`, "null", "not a url"]) {
 			const res = await signInRequest(f, JSON.stringify({ code: f.mintCode().code }), { Origin: origin });
 			expect(res.status).toBe(403);
 			expect(await res.json()).toEqual({ error: "cross-site request refused" });
@@ -155,6 +157,10 @@ describe("request guard", () => {
 		const mismatch = await fetch(`${f.origin}/session`, { headers: { Host: `localhost:${f.port}`, Origin: `http://127.0.0.1:${f.port}` } });
 		expect(mismatch.status).toBe(403);
 		expect((await signInRequest(f, JSON.stringify({ code: f.mintCode().code }), { Origin: f.origin })).status).toBe(204);
+		// Through a loopback proxy (e.g. Tern Remote), Host and Origin both carry the proxy's port.
+		const proxiedPort = f.port + 1;
+		const proxied = await signInRequest(f, JSON.stringify({ code: f.mintCode().code }), { Host: `127.0.0.1:${proxiedPort}`, Origin: `http://127.0.0.1:${proxiedPort}` });
+		expect(proxied.status).toBe(204);
 	});
 
 	test("a mutation needs X-Omp-Dashboard: 1", async () => {

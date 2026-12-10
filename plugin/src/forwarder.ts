@@ -191,6 +191,14 @@ function badPath(path: string): boolean {
 	return lower.includes("..") || lower.includes("%2e") || lower.includes("%2f") || lower.includes("%5c") || lower.includes("\\") || lower.includes("//");
 }
 
+/** Whether `host` (already lowercased) is `127.0.0.1`, `localhost` or `[::1]` with a valid TCP port (1–65535). */
+function isLoopbackHost(host: string): boolean {
+	const match = /^(?:127\.0\.0\.1|localhost|\[::1\]):([1-9]\d{0,4})$/.exec(host);
+	if (match === null) return false;
+	const port = Number(match[1]);
+	return port >= 1 && port <= 65535;
+}
+
 /** The sign-in code of `req`, `"token"` for a pasted token (never honored), or null when the body is anything else. */
 async function readCredential(req: Request): Promise<{ code: string } | "token" | null> {
 	const declared = req.headers.get("content-length");
@@ -241,8 +249,6 @@ export class DashboardForwarder {
 	readonly #idleStopMs: number;
 	readonly #sessions: Sessions;
 	readonly #limiter: AttemptLimiter;
-	readonly #hosts: ReadonlySet<string>;
-	readonly #origins: ReadonlySet<string>;
 	readonly #server: Bun.Server<undefined>;
 	readonly #onExit = (): void => this.stop();
 	#idleTimer: NodeJS.Timeout | undefined;
@@ -267,8 +273,6 @@ export class DashboardForwarder {
 		});
 		this.port = this.#server.port as number;
 		this.origin = `http://127.0.0.1:${this.port}`;
-		this.#hosts = new Set([`127.0.0.1:${this.port}`, `localhost:${this.port}`]);
-		this.#origins = new Set([`http://127.0.0.1:${this.port}`, `http://localhost:${this.port}`]);
 		process.once("exit", this.#onExit);
 		this.#touch();
 	}
@@ -296,22 +300,19 @@ export class DashboardForwarder {
 		this.#idleTimer.unref();
 	}
 
-	/** The refusal for a request that does not look like the page's own, or null to go on; mirrors the service's `checkRequest`. */
+	/**
+	 * The refusal for a request that does not look like the page's own, or null to go on; mirrors the service's
+	 * `checkRequest`. Any loopback port is accepted so loopback proxies (Tern Remote's page proxy, SSH port forwards)
+	 * that preserve their own ephemeral port in `Host` and `Origin` work; DNS rebinding is still refused (421) and
+	 * cross-port local pages are still refused (403) by `Sec-Fetch-Site` and `Origin !== http://<Host>`.
+	 */
 	#guard(req: Request): Response | null {
 		const host = req.headers.get("host")?.toLowerCase() ?? "";
-		if (!this.#hosts.has(host)) return failure(421, "unexpected host");
+		if (!isLoopbackHost(host)) return failure(421, "unexpected host");
 		const site = req.headers.get("sec-fetch-site");
 		if (site !== null && site !== "same-origin" && site !== "none") return failure(403, "cross-site request refused");
 		const origin = req.headers.get("origin");
-		if (origin !== null) {
-			let originHost: string;
-			try {
-				originHost = new URL(origin).host.toLowerCase();
-			} catch {
-				return failure(403, "cross-site request refused");
-			}
-			if (!this.#origins.has(origin.toLowerCase()) || originHost !== host) return failure(403, "cross-site request refused");
-		}
+		if (origin !== null && origin.toLowerCase() !== `http://${host}`) return failure(403, "cross-site request refused");
 		if (req.method !== "GET" && req.method !== "HEAD" && req.headers.get(DASHBOARD_HEADER) !== "1") {
 			return failure(403, `${DASHBOARD_HEADER} header required`);
 		}
