@@ -22,6 +22,7 @@ Editors that host Agent Client Protocol agents can run cloud agents: `omp-cloud 
 
 - **The release binary is about 30 MB larger.** It now carries the code that hands a workspace off, for `omp-cloud acp`. Nothing changes for the service.
 - **Cloud agents look like omp's own subagents.** The hand-off and result cards, the `cloud` tool's cards and the hub draw each thread as omp draws a native subagent: the model with its thinking level, the call it is making now with its intent and a running clock, its tools, requests, tokens, context, cost and run time, badges such as `needs you`, `read-only` and `PR #n`, the task on hover, and the subagents it started nested under it. They follow the running turn live, in Tern and in a plain terminal; the action buttons stay under each card.
+- **`/cloud dashboard` launches like omp's `/stats`.** In Tern it opens the dashboard directly in a browser block beside omp's pane (falling back to your system browser elsewhere) and leaves a persistent notice in the transcript instead of a disappearing notification popup, with Open dashboard, Open in browser and Copy link buttons that each mint a fresh one-time sign-in link on click. Outside the interactive UI it still prints a one-time sign-in link without launching a browser.
 
 ### Fixed
 

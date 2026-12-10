@@ -265,7 +265,19 @@ export interface UpdateCard extends CardBase {
 	notes: string;
 }
 
-export type CardDetails = LaunchCard | TurnCard | QuestionCard | InventoryCard | NoticeCard | UpdateCard | LoginCard;
+export type CardDetails = LaunchCard | TurnCard | QuestionCard | InventoryCard | NoticeCard | UpdateCard | LoginCard | DashboardCard;
+
+/** The dashboard notice (`/cloud dashboard`): stays in the transcript with actions that mint a fresh one-time sign-in link on click. Never stores a code. */
+export interface DashboardCard extends CardBase {
+	kind: "dashboard";
+	/** The dashboard's base address (without any one-time `#<code>` fragment). */
+	url: string;
+}
+
+/** The card of `/cloud dashboard`: origin "user", thread "", non-secret base URL. */
+export function dashboardCard(url: string): DashboardCard {
+	return { v: CARD_VERSION, kind: "dashboard", origin: "user", thread: "", url };
+}
 
 /** A provider sign-in that waits for the owner (`/cloud login`); the card keeps the link in the transcript. The model's `content` never carries the URL or the code. */
 export interface LoginCard extends CardBase {
@@ -290,7 +302,7 @@ function loginTitle(d: LoginCard): string {
 	return `☁ Sign the cloud broker in to ${d.provider}`;
 }
 
-const KINDS: readonly string[] = ["launch", "turn", "question", "inventory", "notice", "update", "login"];
+const KINDS: readonly string[] = ["launch", "turn", "question", "inventory", "notice", "update", "login", "dashboard"];
 
 /** The card a message carries, or undefined for a message of another shape or version (other plugin builds, other extensions); the host then renders its `content`. */
 export function asCard(details: unknown): CardDetails | undefined {
@@ -303,6 +315,10 @@ export function asCard(details: unknown): CardDetails | undefined {
 	}
 	if (details.kind === "login") {
 		const ok = [details.provider, details.url, details.userCode, details.instructions].every(f => typeof f === "string");
+		if (!ok) return undefined;
+	}
+	if (details.kind === "dashboard") {
+		const ok = typeof details.thread === "string" && typeof details.url === "string";
 		if (!ok) return undefined;
 	}
 	return details as unknown as CardDetails;
@@ -686,6 +702,8 @@ export function cardContent(d: CardDetails): string {
 			return `[cloud] The owner is signing the cloud broker in to ${d.provider} in a browser.`;
 		case "update":
 			return `[cloud] omp-cloud ${d.version} is ready to install on the cloud service. The owner installs it with /cloud update or the card's Restart to update button; nothing to do unless the user asks.`;
+		case "dashboard":
+			return "[cloud] The owner opened the omp-cloud dashboard. Nothing to do unless the user asks.";
 	}
 }
 
@@ -792,6 +810,8 @@ export function cardPlain(d: CardDetails): string[] {
 			return [loginTitle(d), ...(d.url !== "" ? [`open: ${d.url}`] : []), ...(d.userCode !== "" ? [`code: ${d.userCode}`] : []), ...(d.instructions !== "" ? [d.instructions] : [])];
 		case "update":
 			return [`☁ omp-cloud ${d.version} is ready`, "Downloaded and verified: restarting the service installs it.", ...(d.notes ? ["", ...d.notes.split("\n")] : []), "/cloud update"];
+		case "dashboard":
+			return [`☁ Dashboard available at ${d.url}`, "/cloud dashboard"];
 	}
 }
 
@@ -1050,13 +1070,40 @@ function noticeNode(d: NoticeCard): UiNode {
 	return card({ role: "omp.cloud.card", head: [span(d.title, "accent strong")] }, rows, "card");
 }
 
+/**
+ * The dashboard notice (`/cloud dashboard`): modeled on omp's `/stats` notice. Keeps the base URL in the transcript
+ * with actions that mint a fresh one-time sign-in link on click, so opening or copying never hands out a spent code.
+ */
+function dashboardNode(d: DashboardCard, actions: CardActions): UiNode {
+	const native = nativeRendering();
+	const asButton = !native || nativeSupports("button");
+	const buttons: CardButton[] = native
+		? [
+				{ act: { kind: "dashboard-open" }, label: "Open dashboard", title: "Open the dashboard beside this pane (mints a fresh sign-in link)" },
+				{ act: { kind: "dashboard-browser" }, label: "Open in browser ↗", title: `Open ${d.url} in the system browser (mints a fresh sign-in link)` },
+				{ act: { kind: "dashboard-copy" }, label: "Copy link", title: "Copy a fresh one-time sign-in link (valid 60 s)" },
+			]
+		: [
+				{ act: { kind: "dashboard-open" }, label: "Open dashboard ↗", title: `Open ${d.url} in the system browser (mints a fresh sign-in link)` },
+				{ act: { kind: "dashboard-copy" }, label: "Copy link", title: "Copy a fresh one-time sign-in link (valid 60 s)" },
+			];
+	const label = text([span("☁ Dashboard available at ", "muted"), span(d.url, "mono")], { wrap: "word", ...(native ? { grow: 1 } : {}) }, "url");
+	const bar = actionBar(buttons, asButton);
+	const onAction = (act: string): void => {
+		const parsed = parseAct(act);
+		if (parsed) actions.run("", parsed);
+	};
+	if (native) return row([label, bar], { role: "omp.cloud.dashboard", align: "center", gap: "md", wrap: true }, "dashboard", { onAction });
+	return col([label, bar], { role: "omp.cloud.dashboard", gap: "none" }, "dashboard", { onAction });
+}
+
 // ---------------------------------------------------------------------------
 // Buttons
 // ---------------------------------------------------------------------------
 
 /** What a button on a card asks for. `question` is `<turn>:<questionId>` of the question card. */
 export type CardAct =
-	| { kind: "reply" | "pull" | "resume" | "show" | "stop" | "update" }
+	| { kind: "reply" | "pull" | "resume" | "show" | "stop" | "update" | "dashboard-open" | "dashboard-browser" | "dashboard-copy" }
 	/** One option of a single-choice question; `option` indexes the question's options. */
 	| { kind: "answer"; question: string; option: number }
 	/** A free-text answer, or the answer to a multi-choice question. */
@@ -1098,6 +1145,9 @@ function parseAct(act: string): CardAct | undefined {
 		case "show":
 		case "stop":
 		case "update":
+		case "dashboard-open":
+		case "dashboard-browser":
+		case "dashboard-copy":
 			return question === undefined ? { kind } : undefined;
 		case "answer":
 			return question && option !== undefined && /^\d+$/.test(option) ? { kind, question, option: Number(option) } : undefined;
@@ -1518,6 +1568,8 @@ export function cardRenderer(actions: CardActions): MessageRenderer {
 				return loginNode(d);
 			case "notice":
 				return noticeNode(d);
+			case "dashboard":
+				return dashboardNode(d, actions);
 		}
 	};
 }

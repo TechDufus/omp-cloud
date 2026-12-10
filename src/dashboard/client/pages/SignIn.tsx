@@ -53,7 +53,7 @@ export function SignIn({ notice, onSignedIn }: SignInProps) {
 				)}
 				<Card title="Sign in" description="Open the link from omp, or paste the API token.">
 					<p className="signin-hint">
-						In omp, run <code>/cloud dashboard</code> and open the link it prints. A link works once and for 60 seconds.
+						In omp, run <code>/cloud dashboard</code> to open the dashboard or copy a sign-in link. A link works once and for 60 seconds.
 					</p>
 					<form className="signin-form" onSubmit={submit}>
 						<label className="signin-label">

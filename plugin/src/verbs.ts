@@ -13,12 +13,12 @@ import { openPath } from "@oh-my-pi/pi-coding-agent/utils/open";
 import { copyToClipboard } from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { fullAccess, youLine } from "./access";
 import { capacityLine, readCapacity } from "./capacity";
-import { DETAILS_REPLY_MAX, inventoryCard, loginCard, noticeCard, patternProviders, QUESTIONS, updateCard, type CardAct, type CardActions, type NoticeCard } from "./cards";
+import { dashboardCard, DETAILS_REPLY_MAX, inventoryCard, loginCard, noticeCard, patternProviders, QUESTIONS, updateCard, type CardAct, type CardActions, type NoticeCard } from "./cards";
 import { cloudLines, knownClouds, readConfig, resolveConnection, setDefaultCloud, statusLines, tilde, type CloudConfig, type CloudsView, type Connection, type ConnectionSource, type DeliverMode, type Env } from "./config";
 import { CLOUD_SOURCES, completions, parseCommand, shortName, USAGE_CONNECT, USAGE_LOGIN, type Command, type Completion } from "./commands";
 import { runConnect, type ConnectOutcome } from "./connect";
 import { readConnectionFile, type PairedConnection } from "./connection";
-import { runDashboard, showForwardedDashboard } from "./dashboard";
+import { dashboardBaseUrl, dashboardLines, mintDashboardLink, mintForwardedDashboard, openDashboardPage, type TernOpener } from "./dashboard";
 import { CloudAgents, planModeFromEntries } from "./cloud-agents";
 import { CloudJobs } from "./cloud-jobs";
 import { Deliverer, launchCard, originsFromEntries, THREAD_ENTRY, threadsFromEntries } from "./deliver";
@@ -39,7 +39,7 @@ import { repoKey } from "./repo-key";
 import { syncConversation, type SyncOutcome } from "./session-sync";
 import { git, gitRaw, resolveRemote } from "./snapshot";
 import { pinnedFetch } from "./transport";
-import { UserError, type AnswerBody, type Capacity, type CommandHost, type Host, type IrcReceiptKind, type Login, type PairingOffer, type PiHost, type Question, type ResultHeaders, type ThreadDetail, type ThreadOrigin, type ThreadSummary, type UpdateStatus, type Whoami } from "./types";
+import { UserError, type AnswerBody, type Capacity, type CommandHost, type DashboardLink, type Host, type IrcReceiptKind, type Login, type PairingOffer, type PiHost, type Question, type ResultHeaders, type ThreadDetail, type ThreadOrigin, type ThreadSummary, type UpdateStatus, type Whoami } from "./types";
 import type { DelegateRequest, DelegateResult, DelegateRun, PullRequest, ToolCloud, ToolSession } from "./tool";
 import { helpLines, resultLine, WIDGET_KEY, Watcher, type WatchSink } from "./watch";
 import type { WaitOptions, WaitResult } from "./wait";
@@ -201,12 +201,15 @@ export class Cloud implements CardActions, ToolCloud {
 	readonly #autoAsk: AutoAsker;
 
 	readonly #open: (urlOrPath: string) => void;
+	readonly #copy: (text: string) => Promise<void> | void;
+	readonly #openTern: TernOpener | undefined;
 	/** The retry schedule of every client this instance builds. */
 	readonly #tuning: ClientTuning;
 
 	/**
 	 * `open` launches the user's browser; `terminal` is where notifications and OSC 7501 records go (the host's terminal by
-	 * default); `tuning` is the clients' retry schedule (production keeps the default; a test shortens it).
+	 * default); `tuning` is the clients' retry schedule (production keeps the default; a test shortens it); `io` overrides
+	 * clipboard writes and Tern page opening for tests.
 	 */
 	constructor(
 		pi: PiHost,
@@ -216,12 +219,15 @@ export class Cloud implements CardActions, ToolCloud {
 		open: (urlOrPath: string) => void = openPath,
 		terminal?: TerminalSink,
 		tuning: ClientTuning = {},
+		io?: { copy?: (text: string) => Promise<void> | void; openTern?: TernOpener },
 	) {
 		this.#tuning = tuning;
 		this.#pi = pi;
 		this.#ownRoot = ownRoot;
 		this.#env = env;
 		this.#open = open;
+		this.#copy = io?.copy ?? copyToClipboard;
+		this.#openTern = io?.openTern;
 		this.#home = home;
 		const sink: TerminalSink = terminal ?? {
 			notify: notifyTerminal,
@@ -648,12 +654,7 @@ export class Cloud implements CardActions, ToolCloud {
 			await this.#loginFlow(ctx, s, parsed.provider);
 			return;
 		}
-		if (parsed.kind === "dashboard") {
-			const link = s.conn.paired ? showForwardedDashboard(this.#forwarderFor(s, s.conn.paired), ctx.ui) : await runDashboard(s.client, ctx.ui);
-			// Only the interactive TUI opens a browser: never RPC or print mode. The link was printed either way.
-			if (ctx.mode === "tui") this.#open(link.url);
-			return;
-		}
+		if (parsed.kind === "dashboard") return this.#dashboard(ctx, s);
 		if (parsed.kind === "pair") return this.#pair(ctx, s);
 		if (parsed.kind === "devices") {
 			if (parsed.access !== undefined) await runAccess(s.client, ctx.ui, parsed.access.target, parsed.access.value, s.conn.paired?.device.id);
@@ -952,6 +953,48 @@ export class Cloud implements CardActions, ToolCloud {
 		return this.#forwarder;
 	}
 
+	/** Mints a fresh one-time dashboard sign-in link: locally on a paired forwarder, else from the service. */
+	async #mintDashboard(s: Session): Promise<DashboardLink> {
+		return s.conn.paired ? mintForwardedDashboard(this.#forwarderFor(s, s.conn.paired)) : await mintDashboardLink(s.client);
+	}
+
+	/** Opens `url` in Tern beside omp (falling back to the system browser), or directly in the system browser. */
+	async #openDashboardUrl(url: string, where: "auto" | "browser"): Promise<void> {
+		if (where === "browser") {
+			this.#open(url);
+			return;
+		}
+		await openDashboardPage(url, { env: this.#env, openBrowser: this.#open, openTern: this.#openTern });
+	}
+
+	/**
+	 * `/cloud dashboard`: in the interactive TUI, opens the dashboard beside omp in Tern (falling back to the system
+	 * browser) and leaves a persistent notice in the transcript with actions that mint fresh links on click. Outside the
+	 * TUI (RPC, print), prints the one-time sign-in link without launching a browser.
+	 */
+	async #dashboard(ctx: Host, s: Session): Promise<void> {
+		const link = await this.#mintDashboard(s);
+		if (ctx.mode !== "tui") {
+			ctx.ui.notify(dashboardLines(link).join("\n"), "info");
+			return;
+		}
+		await this.#openDashboardUrl(link.url, "auto");
+		this.#deliver.post(ctx, dashboardCard(dashboardBaseUrl(link.url)));
+	}
+
+	/** Re-mints a fresh one-time link and opens it (from the dashboard card's Open buttons). */
+	async #openDashboard(s: Session, where: "auto" | "browser"): Promise<void> {
+		const link = await this.#mintDashboard(s);
+		await this.#openDashboardUrl(link.url, where);
+	}
+
+	/** Mints a fresh one-time link and copies it to the clipboard (from the dashboard card's Copy link button). */
+	async #copyDashboardLink(ctx: Host, s: Session): Promise<void> {
+		const link = await this.#mintDashboard(s);
+		await this.#copy(link.url);
+		ctx.ui.notify("☁ copied one-time sign-in link (valid 60 s)", "info");
+	}
+
 	/** Stops the preview forwarders of `thread` (every one when omitted), of `port` only when given; how many were running. */
 	stopPreviews(thread?: string, port?: number): number {
 		let running = 0;
@@ -1156,6 +1199,9 @@ export class Cloud implements CardActions, ToolCloud {
 		try {
 			const s = await this.#session(ctx, "quick");
 			if (act.kind === "update") return await this.#updateCommand(ctx, s);
+			if (act.kind === "dashboard-open") return await this.#openDashboard(s, "auto");
+			if (act.kind === "dashboard-browser") return await this.#openDashboard(s, "browser");
+			if (act.kind === "dashboard-copy") return await this.#copyDashboardLink(ctx, s);
 			const known = (await this.#threadList(s)).find(t => t.id === thread);
 			if (!known) throw new UserError(`☁ ${shortName(thread)} no longer exists`);
 			switch (act.kind) {

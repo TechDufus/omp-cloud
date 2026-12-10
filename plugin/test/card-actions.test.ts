@@ -24,6 +24,8 @@ const state = {
 	stream: undefined as ReadableStreamDefaultController<Uint8Array> | undefined,
 	/** The thread was deleted after it was listed. */
 	gone: false,
+	/** Monotonic counter for minted dashboard one-time links. */
+	dashboardLinks: 0,
 };
 
 function reset(): void {
@@ -32,6 +34,7 @@ function reset(): void {
 	state.detail = detail({ id: ID, name: "Fix greeting bug", title: "Add Greet", phase: "idle", turns: [turn(1, { reply: "All done." })] });
 	state.stream = undefined;
 	state.gone = false;
+	state.dashboardLinks = 0;
 }
 
 let server: Bun.Server<undefined>;
@@ -60,6 +63,10 @@ beforeAll(() => {
 				return Response.json({ turn: { id: 3 } }, { status: 201 });
 			}
 			if (req.method === "POST" && p === `${T}/stop`) return Response.json({ stoppedRunning: true, cancelled: 2 });
+			if (req.method === "POST" && p === "/api/v1/dashboard/links") {
+				const n = ++state.dashboardLinks;
+				return Response.json({ url: `http://127.0.0.1:8081/#code-${n}`, expiresAt: "2026-10-20T00:01:00.000Z" }, { status: 201 });
+			}
 			const answer = /^\/api\/v1\/threads\/[^/]+\/turns\/(\d+)\/questions\/(\d+)\/answer$/.exec(p);
 			if (req.method === "POST" && answer) {
 				r.json = await req.json();
@@ -92,13 +99,19 @@ interface Rig {
 	/** The titles and placeholders of the inputs the user was asked, and what they typed (`undefined` cancels). */
 	asked: { title: string; placeholder: string | undefined }[];
 	typed: { next: string | undefined };
+	opened: string[];
+	copied: string[];
+	ternOpened: { url: string; how: string; disconnected: boolean }[];
 }
 
 /** A `Cloud` that has seen a context (as it does at `session_start`), over the fake service. */
-async function setup(over: { prompts?: boolean } = {}): Promise<Rig> {
+async function setup(over: { prompts?: boolean; tern?: boolean } = {}): Promise<Rig> {
 	const env = await cloudEnv(`url: http://127.0.0.1:${server.port}\ntoken: tok\n`);
 	const asked: Rig["asked"] = [];
 	const typed: Rig["typed"] = { next: "ship it" };
+	const opened: string[] = [];
+	const copied: string[] = [];
+	const ternOpened: Rig["ternOpened"] = [];
 	const host = fakeHost({
 		cwd: await tmp("omp-cloud-cwd-"),
 		input:
@@ -110,10 +123,21 @@ async function setup(over: { prompts?: boolean } = {}): Promise<Rig> {
 					},
 	});
 	const pi = fakePi();
-	const cloud = new Cloud(pi.pi, "/own", env, undefined, undefined, undefined, FAST_RETRY);
+	const cloud = new Cloud(pi.pi, "/own", env, undefined, url => void opened.push(url), undefined, FAST_RETRY, {
+		copy: text => void copied.push(text),
+		...(over.tern
+			? {
+					openTern: async (url, how) => {
+						const entry = { url, how, disconnected: false };
+						ternOpened.push(entry);
+						return { disconnect: () => void (entry.disconnected = true) };
+					},
+				}
+			: {}),
+	});
 	live.push({ cloud, host });
 	cloud.rebind(host.host);
-	return { cloud, host, pi, asked, typed };
+	return { cloud, host, pi, asked, typed, opened, copied, ternOpened };
 }
 
 /** Runs a button and waits until `done` holds: buttons run in the background. */
@@ -303,6 +327,27 @@ describe("the other buttons run their verbs", () => {
 		await r.cloud.handle("unwatch", { ...r.host.host, switchSession: async () => ({ cancelled: false }) });
 		await press(r, { kind: "resume" }, () => notes(r).length === 2);
 		expect(notes(r)[1]).toBe("☁ not a git repository");
+	});
+
+	test("dashboard buttons mint a fresh one-time link on every click: open in Tern or browser, open directly in browser, and copy", async () => {
+		const r = await setup({ tern: true });
+		await press(r, { kind: "dashboard-open" }, () => r.ternOpened.length === 1, "");
+		expect(r.ternOpened).toEqual([{ url: "http://127.0.0.1:8081/#code-1", how: "beside", disconnected: true }]);
+		expect(r.opened).toEqual([]);
+
+		await press(r, { kind: "dashboard-browser" }, () => r.opened.length === 1, "");
+		expect(r.opened).toEqual(["http://127.0.0.1:8081/#code-2"]);
+		expect(r.ternOpened).toHaveLength(1);
+
+		await press(r, { kind: "dashboard-copy" }, () => r.copied.length === 1 && notes(r).length === 1, "");
+		expect(r.copied).toEqual(["http://127.0.0.1:8081/#code-3"]);
+		expect(notes(r)).toEqual(["☁ copied one-time sign-in link (valid 60 s)"]);
+		expect(r.pi.sent).toEqual([]);
+
+		const plain = await setup();
+		await press(plain, { kind: "dashboard-open" }, () => plain.opened.length === 1, "");
+		expect(plain.opened).toEqual(["http://127.0.0.1:8081/#code-4"]);
+		expect(plain.ternOpened).toEqual([]);
 	});
 });
 

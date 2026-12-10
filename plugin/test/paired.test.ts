@@ -390,7 +390,7 @@ describe("/cloud dashboard on a paired connection", () => {
 		}
 	});
 
-	test("the browser opens on both paths in the interactive TUI only, and the link is printed either way", async () => {
+	test("in the interactive TUI it opens the minted link and posts a card without a code; outside it prints the link and opens nothing", async () => {
 		const svc = fakeTls(cert, (req, url) => (url.pathname.startsWith("/api/v1/dashboard/static") ? new Response("<html></html>") : answerWhoami(req, url)));
 		const owner = plainService((_req, url) => (url.pathname === "/api/v1/dashboard/links" ? Response.json({ url: "http://127.0.0.1:8081/#c0de", expiresAt: "2026-10-20T00:01:00.000Z" }, { status: 201 }) : Response.json({}, { status: 404 })));
 		for (const mode of ["rpc", "print", undefined]) {
@@ -401,6 +401,8 @@ describe("/cloud dashboard on a paired connection", () => {
 			p.cloud.stopForwarder();
 			expect(notes(o)).toContain("☁ dashboard: http://127.0.0.1:8081/#c0de");
 			expect(notes(p)).toContain("☁ dashboard: http://127.0.0.1:");
+			expect(o.pi.sent).toEqual([]);
+			expect(p.pi.sent).toEqual([]);
 		}
 		expect(opened).toEqual([]);
 
@@ -409,9 +411,16 @@ describe("/cloud dashboard on a paired connection", () => {
 		await run(o, "dashboard");
 		await run(p, "dashboard");
 		p.cloud.stopForwarder();
-		const printed = /http:\/\/127\.0\.0\.1:\d+\/#\S+/.exec(notes(p))?.[0];
-		expect(opened).toEqual(["http://127.0.0.1:8081/#c0de", printed ?? "missing"]);
-		expect(notes(o)).toContain("☁ dashboard: http://127.0.0.1:8081/#c0de");
+		expect(opened).toHaveLength(2);
+		expect(opened[0]).toBe("http://127.0.0.1:8081/#c0de");
+		expect(opened[1]).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/#\S+$/);
+		const pairedOrigin = opened[1]?.split("/#", 1)[0];
+		expect(o.host.notes).toEqual([]);
+		expect(p.host.notes).toEqual([]);
+		expect(o.pi.sent[0]?.message.details).toMatchObject({ kind: "dashboard", url: "http://127.0.0.1:8081" });
+		expect(p.pi.sent[0]?.message.details).toMatchObject({ kind: "dashboard", url: pairedOrigin });
+		expect(JSON.stringify([o.pi.sent, p.pi.sent])).not.toContain("#c0de");
+		expect(JSON.stringify(p.pi.sent)).not.toContain(p.connection.token);
 	});
 
 	test("on an owner connection it still asks the service for a link", async () => {

@@ -21,6 +21,7 @@ import {
 	cardEvents,
 	cardPlain,
 	cardRenderer,
+	dashboardCard,
 	inventoryCard,
 	loginCard,
 	nativeInventory,
@@ -1088,7 +1089,7 @@ describe("card renderer", () => {
 	test("every card kind is a node tree a plain terminal paints; a folded turn card is its head and its agent's row, an open one adds the reply, the artifacts and the events", () => {
 		const inv = inventoryCard(whoami(), [summary({ id: ID })], NOW);
 		const notice = noticeCard(ID, "Pulled omp-cloud/x @ 01234567", ["2 commits · +3 −1", "  abc1234 add one", "next: git merge --ff-only omp-cloud/x"], "Some **bold** reply");
-		for (const d of [launch(), turnCard(), question(), inv, notice, updateCard("0.5.1", "notes"), loginCard({ provider: "openai-codex", url: "https://example.com/x", userCode: "", instructions: "" })]) {
+		for (const d of [launch(), turnCard(), question(), inv, notice, updateCard("0.5.1", "notes"), loginCard({ provider: "openai-codex", url: "https://example.com/x", userCode: "", instructions: "" }), dashboardCard("http://127.0.0.1:8081")]) {
 			expect(paint(renderCard(d), 100).length).toBeGreaterThan(1);
 		}
 		const short = ID.slice(-6);
@@ -1865,6 +1866,49 @@ describe("buttons on hand-off, result and question cards", () => {
 		expect(card.notes.length).toBeLessThan(1600);
 		expect(cardContent(card)).toBe("[cloud] omp-cloud 0.5.1 is ready to install on the cloud service. The owner installs it with /cloud update or the card's Restart to update button; nothing to do unless the user asks.");
 		expect(cardPlain(updateCard("0.5.1", "")).join("\n")).toBe("☁ omp-cloud 0.5.1 is ready\nDownloaded and verified: restarting the service installs it.\n/cloud update");
+	});
+
+	test("the dashboard card: Tern offers Open dashboard, Open in browser and Copy link in one row; a terminal offers Open dashboard and Copy link", () => {
+		tern();
+		runs.length = 0;
+		const url = "http://127.0.0.1:8081";
+		const card = dashboardCard(url);
+		const root = render(card);
+		expect(tree(root).k).toBe("row");
+		expect(tree(root).p?.role).toBe("omp.cloud.dashboard");
+		const nativeButtons = buttons(root);
+		expect(nativeButtons.map(b => [b.label, b.act])).toEqual([
+			["Open dashboard", "dashboard-open"],
+			["Open in browser ↗", "dashboard-browser"],
+			["Copy link", "dashboard-copy"],
+		]);
+		for (const act of ["dashboard-open", "dashboard-browser", "dashboard-copy"] as const) click(root, act);
+		expect(runs).toEqual([
+			["", { kind: "dashboard-open" }],
+			["", { kind: "dashboard-browser" }],
+			["", { kind: "dashboard-copy" }],
+		]);
+
+		terminal();
+		const termRoot = render(card);
+		expect(tree(termRoot).k).toBe("col");
+		expect(buttons(termRoot).map(b => [b.label, b.act])).toEqual([
+			["Open dashboard ↗", "dashboard-open"],
+			["Copy link", "dashboard-copy"],
+		]);
+		const painted = paint(termRoot, 100).join("\n");
+		expect(painted).toContain(`☁ Dashboard available at ${url}`);
+		expect(painted).toContain("Open dashboard ↗");
+		expect(painted).toContain("Copy link");
+	});
+
+	test("the dashboard card validates its shape and never gives the model its URL", () => {
+		const card = dashboardCard("http://127.0.0.1:8081");
+		expect(asCard(card)).toEqual(card);
+		expect(asCard({ ...card, url: 123 })).toBeUndefined();
+		expect(asCard({ ...card, thread: 123 })).toBeUndefined();
+		expect(cardContent(card)).toBe("[cloud] The owner opened the omp-cloud dashboard. Nothing to do unless the user asks.");
+		expect(cardPlain(card)).toEqual(["☁ Dashboard available at http://127.0.0.1:8081", "/cloud dashboard"]);
 	});
 
 	test("only these cards carry buttons: a list, a notice and a login render without a click handler", () => {
