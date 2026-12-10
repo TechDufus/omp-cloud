@@ -301,6 +301,8 @@ export const SHIM_MEMBERS: readonly ShimMember[] = [
 	{ path: "extensionRunner", kind: "get", consumer: "modes/utils/ui-helpers.ts; modes/interactive/transcript.tsx; modes/controllers/event-controller.ts" },
 	{ path: "tokenRate", kind: "get", consumer: "modes/interactive/status-line.ts composerRate" },
 	{ path: "tokenRate.rate", kind: "call", consumer: "modes/interactive/status-line.ts composerRate" },
+	{ path: "requests", kind: "get", consumer: "modes/controllers/event-controller.ts watchRequests, restorePendingReply, message_end; input-controller.ts handleRetry, restartRequest (omp ≥ 19.4)" },
+	{ path: "requests.subscribe", kind: "call", consumer: "modes/controllers/event-controller.ts watchRequests (the focus controller's attach, omp ≥ 19.4)", args: () => [() => {}] },
 	{ path: "getToolByName", kind: "call", consumer: "modes/controllers/event-controller.ts; modes/utils/ui-helpers.ts", args: () => ["read"] },
 	{ path: "hasBuiltInTool", kind: "call", consumer: "modes/interactive/transcript.tsx; modes/controllers/event-controller.ts", args: () => ["read"] },
 	{ path: "getTodoPhases", kind: "call", consumer: "modes/controllers/event-controller.ts; modes/interactive-mode.ts reloadTodos" },
@@ -602,6 +604,9 @@ export class CloudSession {
 
 	/** The working row's generation rate: a cloud agent reports none. */
 	readonly tokenRate = { rate: (): null => null };
+
+	/** omp's provider-request monitor: a cloud agent sends no request from here, so none is ever `live` or `last` and none is announced. */
+	readonly requests = { subscribe: (_listener: unknown): (() => void) => () => {} };
 
 	getToolByName(_name: string): undefined {
 		return undefined;

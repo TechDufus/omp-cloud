@@ -29,6 +29,7 @@ Editors that host Agent Client Protocol agents can run cloud agents: `omp-cloud 
 - **An agent the model starts returns its own result again when the owner's omp runs an advisor.** With `advisor.enabled` in the shipped omp settings, the advisor's review arrived after the agent's final message and woke it, so the result the model got was the agent's answer to the review (such as `Nothing more to change: …`). Cloud agents the model starts now run without an advisor, as omp's own subagents do; threads you start with `/cloud` keep your setting.
 - **A delegated agent's row names its task.** The `cloud` tool's delegate card showed the first heading of a task written in sections, such as `# Target`; it now shows the thread's name.
 - **Opening a thread's result unfolds it, and finished turn cards no longer carry a duplicate Show button.** Hub Open (`o`), `/cloud show` and a launch card's Show button now open the turn card unfolded so its reply shows at once, and the redundant Show button that re-posted identical turn cards is gone from finished and failed turn cards.
+- **Opening a cloud agent in omp 19.4 no longer fails.** Clicking a cloud agent's row, or focusing it from the Agent Hub, showed `undefined is not an object (evaluating 'e.requests.subscribe')`; the focused view now opens.
 
 ## 0.9.1 (2026-11-16)
 
