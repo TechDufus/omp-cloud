@@ -1605,4 +1605,15 @@ describe("the cloud agent in omp's Subagents strip and task progress", () => {
 		expect(() => loud.sync(running(), [])).not.toThrow();
 		expect(throwing.jobs[0]?.reports.length).toBeGreaterThan(0);
 	});
+
+	test("populates AgentProgress.recentOutput newest-first from assistant events and settled turn replies for Tern's Tray", () => {
+		const r = rig();
+		const d = running();
+		r.jobs.sync(d, []);
+		r.jobs.event(d, [], event(1, { kind: "assistant", text: "First line\nSecond line" }));
+		expect(lastProgress(r)).toMatchObject({ recentOutput: ["Second line", "First line"] });
+
+		r.jobs.settle(ended("done"), turn(1, { state: "done", reply: "Opened PR.\nAll checks pass." }));
+		expect(lastProgress(r)).toMatchObject({ status: "completed", recentOutput: ["All checks pass.", "Opened PR."] });
+	});
 });

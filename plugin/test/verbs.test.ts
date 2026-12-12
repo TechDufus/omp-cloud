@@ -319,4 +319,35 @@ describe("the login offer on /cloud <task>", () => {
 		}
 		expect(seen).not.toContain("POST /api/v1/logins");
 	});
+
+	test("in TUI `/cloud login` and `/cloud use` with no arguments post persistent structured cards instead of transient toasts", async () => {
+		const svc = Bun.serve({
+			port: 0,
+			fetch: req => {
+				const url = new URL(req.url);
+				if (url.pathname === "/api/v1/whoami") return Response.json(whoami({ capabilities: ["logins.list"] }));
+				if (url.pathname === "/api/v1/logins") {
+					return Response.json({ logins: [{ provider: "anthropic", account: "dev@example.com", loggedInAt: "2026-10-01T00:00:00Z", renewBy: "", disabled: false, note: "" }], brokerError: "" });
+				}
+				return Response.json({ error: "not found" }, { status: 404 });
+			},
+		});
+		try {
+			const env = await cloudEnv(`url: http://127.0.0.1:${svc.port}\ntoken: tok\n`);
+			const host = fakeHost({ cwd: await tmp("omp-cloud-cwd-"), mode: "tui" });
+			const pi = fakePi();
+			const cloud = new Cloud(pi.pi, "/own", env, await tmp("omp-cloud-home-"), undefined, undefined, FAST_RETRY);
+			const cmdHost = { ...host.host, switchSession: async () => ({ cancelled: false }) };
+
+			await cloud.handle("login", cmdHost);
+			await cloud.handle("use", cmdHost);
+
+			expect(host.notes).toEqual([]);
+			expect(pi.sent).toHaveLength(2);
+			expect(pi.sent[0]?.message.details).toMatchObject({ kind: "notice", title: "Cloud provider logins", table: { cols: [{ id: "provider" }, { id: "account" }, { id: "loggedIn" }, { id: "renewBy" }] } });
+			expect(pi.sent[1]?.message.details).toMatchObject({ kind: "notice", title: "Configured clouds", table: { cols: [{ id: "cloud" }, { id: "url" }, { id: "source" }] } });
+		} finally {
+			svc.stop(true);
+		}
+	});
 });

@@ -100,6 +100,9 @@ function errorView(title: string, message: string): View {
 	return { head: toolHead(title), tone: "error", body: [errorText(cleanText(message).trim() || `${title} failed`)] };
 }
 
+/** Stops a child agent row's or section's fold from bubbling up to omp's enclosing `<tool>` card and collapsing the whole call. */
+const FOLD_LOCAL: kit.UiHandlers = { onToggle: () => {} };
+
 /** The view as one node: a bare card, which is its head row over its body. */
 function viewNode(view: View): UiNode {
 	return kit.card({ head: view.head, tone: view.tone, variant: "bare" }, view.body);
@@ -128,7 +131,7 @@ function taskSummary(task: string): string {
  */
 function threadRow(t: AgentThread, name: string, expanded: boolean, extra: { readOnly?: boolean; body?: Child } = {}): Child {
 	return () => {
-		const view = threadAgentView(t, { name, now: Date.now(), expanded, ...extra });
+		const view = threadAgentView(t, { name, now: Date.now(), expanded, ...extra, on: FOLD_LOCAL });
 		const live = LIVE_AGENTS.progress(t.id);
 		return agentNode(view.status === "running" && live && live.status !== "running" ? { ...view, status: PROGRESS_STATUS[live.status], stats: progressStats(live, false) } : view);
 	};
@@ -172,6 +175,7 @@ function idRow(r: IdRow): Child {
 			expanded: r.expanded,
 			...(r.body === undefined ? {} : { body: r.body }),
 			nested: childAgentNodes(r.thread, now, r.expanded),
+			on: FOLD_LOCAL,
 		});
 	};
 }
@@ -199,7 +203,7 @@ function callView(args: unknown): View {
 			const spawns = spawnsOf(args);
 			return {
 				head: head("delegate", spawns.length > 0 ? plural(spawns.length, "task") : undefined),
-				body: spawns.map((s, i) => agentNode({ name: cloudJobId({ id: "", name: s.name, title: taskSummary(s.task) }), key: `task-${i}`, task: s.name !== "" ? clip(cleanText(s.name), 80) : taskSummary(s.task), assignment: s.task, status: "pending", expanded: false })),
+				body: spawns.map((s, i) => agentNode({ name: cloudJobId({ id: "", name: s.name, title: taskSummary(s.task) }), key: `task-${i}`, task: s.name !== "" ? clip(cleanText(s.name), 80) : taskSummary(s.task), assignment: s.task, status: "pending", expanded: false, on: FOLD_LOCAL })),
 			};
 		}
 		case "send":
@@ -293,6 +297,7 @@ function listView(d: Extract<OpDetails, { op: "list" }>, expanded: boolean): Vie
 				...(t.card.question !== "" || t.card.phase === "waiting" ? [nativeAsk(t.card)] : []),
 			]),
 			kit.stableKey(repo),
+			FOLD_LOCAL,
 		),
 	);
 	const more = d.next === null ? [] : [kit.text([kit.span(`${d.threads.length} of ${d.total} threads · the next page continues from the cursor`, "dim")], { wrap: "none" })];
@@ -536,10 +541,43 @@ function resultView(result: ViewResult, expanded: boolean, args: unknown): View 
 		case "files":
 			return filesView(details, text);
 		case "use":
+			return {
+				head: head("use", details.cloud),
+				tone: "success",
+				body: factsOf([
+					["cloud", details.cloud],
+					["url", details.url],
+				]),
+			};
 		case "connect":
-			return textView(details.op, text);
+			return {
+				head: head("connect", `paired with ${details.server}`),
+				tone: "success",
+				body: factsOf([
+					["server", details.server],
+					["device", details.device],
+					["session", details.using ? "this session uses it now" : "kept existing cloud"],
+				]),
+			};
 		case "preview":
-			return textView("preview", text);
+			if ("stopped" in details) {
+				return {
+					head: head("preview", "stop"),
+					tone: "info",
+					body: [note(details.stopped === 0 ? "no previews were running" : `stopped ${plural(details.stopped, "preview")}`)],
+				};
+			}
+			return {
+				head: head("preview", `${details.thread} :${details.port}`),
+				tone: "success",
+				body: kit.compact([
+					kit.kv([
+						["thread", [kit.span(details.thread, "mono")]],
+						["port", String(details.port)],
+						["url", [kit.span(details.url, "link", { href: details.url })]],
+					]),
+				]),
+			};
 	}
 }
 

@@ -8,7 +8,7 @@ import { plural } from "./format";
 import type { Capacity, Whoami } from "./types";
 
 /** `98304` MB as `96`, `1536` as `1.5`: GiB with at most one decimal. */
-function gib(mb: number): string {
+export function gib(mb: number): string {
 	return String(Math.round((mb / 1024) * 10) / 10);
 }
 

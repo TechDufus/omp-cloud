@@ -3,7 +3,8 @@
 import { rm } from "node:fs/promises";
 import { CloudClient, type ClientTuning } from "./api";
 import { CloudError } from "./errors";
-import { noticeCard, type NoticeCard } from "./cards";
+import { noticeCard, type NoticeCard, type NoticeTable } from "./cards";
+import { span } from "./ui";
 import type { PairedConnection } from "./connection";
 import { formatAge, plural } from "./format";
 import { pinnedFetch } from "./transport";
@@ -18,19 +19,45 @@ function errorText(e: unknown): string {
 
 /** The paired devices as a card: one row each, the caller's own marked. */
 export function devicesCard(devices: readonly Device[], now: number): NoticeCard {
-	const lines = devices.map(d => {
+	const lines: string[] = [];
+	const rows: NoticeTable["rows"] = [];
+	for (const d of devices) {
 		// formatAge says "now" under a minute and "" for an unreadable time; both read as "just now" here.
 		const seenAge = formatAge(d.lastSeenAt, now);
 		const pairedAge = formatAge(d.createdAt, now);
-		const seen =
-			d.lastSeenAt === ""
-				? "never seen"
-				: `seen ${seenAge === "" || seenAge === "now" ? "just now" : `${seenAge} ago`}${d.lastSeenAddress ? ` from ${d.lastSeenAddress}` : ""}`;
-		const paired = pairedAge === "" || pairedAge === "now" ? "paired just now" : `paired ${pairedAge} ago`;
-		return `${d.name}${d.current ? " (this device)" : ""} · ${d.access === "full" ? "full access" : "threads only"} · ${d.platform} · ${d.id.slice(0, 8)} · ${paired} from ${d.pairedFrom} · ${seen}`;
-	});
-	if (lines.length === 0) lines.push("no devices are paired; /cloud pair on the server machine adds one");
-	return noticeCard("", `Paired devices (${devices.length})`, lines);
+		const seenShort = d.lastSeenAt === "" ? "never" : seenAge === "" || seenAge === "now" ? "just now" : `${seenAge} ago`;
+		const seen = d.lastSeenAt === "" ? "never seen" : `seen ${seenShort}${d.lastSeenAddress ? ` from ${d.lastSeenAddress}` : ""}`;
+		const pairedShort = pairedAge === "" || pairedAge === "now" ? "just now" : `${pairedAge} ago`;
+		const paired = `paired ${pairedShort}`;
+		lines.push(`${d.name}${d.current ? " (this device)" : ""} · ${d.access === "full" ? "full access" : "threads only"} · ${d.platform} · ${d.id.slice(0, 8)} · ${paired} from ${d.pairedFrom} · ${seen}`);
+		rows.push({
+			id: d.id,
+			cells: {
+				device: d.current ? [span(d.name, "strong"), span("  this device", "accent")] : [span(d.name, "strong")],
+				access: [span(d.access === "full" ? "full access" : "threads only", d.access === "full" ? "accent" : "muted")],
+				platform: d.platform,
+				id: [span(d.id.slice(0, 8), "mono dim")],
+				seen: [span(seenShort, d.lastSeenAt === "" ? "dim" : "muted")],
+			},
+		});
+	}
+	if (lines.length === 0) {
+		lines.push("no devices are paired; /cloud pair on the server machine adds one");
+		return noticeCard("", `Paired devices (${devices.length})`, lines, "", {
+			notes: [{ text: "No devices are paired; /cloud pair on the server machine adds one.", tone: "muted" }],
+		});
+	}
+	const table: NoticeTable = {
+		cols: [
+			{ id: "device", head: "Device", grow: 1, priority: 5 },
+			{ id: "access", head: "Access", priority: 4 },
+			{ id: "platform", head: "Platform", priority: 2 },
+			{ id: "id", head: "ID", priority: 1 },
+			{ id: "seen", head: "Last seen", align: "end", priority: 3 },
+		],
+		rows,
+	};
+	return noticeCard("", `Paired devices (${devices.length})`, lines, "", { table });
 }
 
 /** The one device `target` names: a name (any case), else a unique id prefix. */

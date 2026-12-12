@@ -252,7 +252,7 @@ describe("registry ref", () => {
 });
 
 describe("session shim", () => {
-	const UNDEFINED_WHEN_IDLE = ["runStartedAt", "sessionFile", "servingModel", "baseSystemPrompt", "agent.state.messages", "extensionRunner", "ttsrManager"];
+	const UNDEFINED_WHEN_IDLE = ["runStartedAt", "sessionFile", "servingModel", "baseSystemPrompt", "agent.state.messages", "extensionRunner", "ttsrManager", "rawSseDebugBuffer"];
 
 	/** `path` of `root`: the object that holds the last member, and the member. */
 	function member(root: unknown, path: string): { owner: unknown; value: unknown } {
@@ -901,5 +901,18 @@ describe("artifacts", () => {
 		expect(turnPayload(d, t, 5).reply).toBe("abcde…");
 		expect(turnPayload(d, t, 8).reply).toBe("abcdefgh");
 		expect(turnPayload(d, t).reply).toBe("abcdefgh");
+	});
+
+	test("CloudSession exposes model.thinking for Tern's Tray, omp 19.5 viewSession members, and idle ref activity", () => {
+		const r = rig();
+		r.agents.observe(idle([turn(1, { title: "Greeting fixed", reply: "Done." })], { model: "anthropic/claude-sonnet-5-5", thinking: "high" }));
+		const session = shimOf(r);
+		expect(session.model).toMatchObject({ id: "claude-sonnet-5-5", provider: "anthropic", thinking: true });
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+		expect(session.cancelPendingColdCompaction()).toBe(false);
+		expect(session.rawSseDebugBuffer).toBeUndefined();
+
+		r.agents.observe(idle([turn(1, { title: "No thinking", reply: "Done." })], { model: "anthropic/claude-sonnet-5-5", thinking: "off" }));
+		expect(session.model?.thinking).toBe(false);
 	});
 });

@@ -5,6 +5,7 @@ import type { UiNode } from "./ui";
 import { shortName, VERBS, verbHelp } from "./commands";
 import { follow, LIFECYCLE_KINDS, wallClock, type Clock, type EventSource, type Follower, type FollowOptions } from "./events";
 import { clip, formatDuration, pushedText, threadHeading, threadTag } from "./format";
+import { thinkingToken } from "./agent-node";
 import type { CloudAgents } from "./cloud-agents";
 import type { CloudJobs, JobSettled } from "./cloud-jobs";
 import { CloudError } from "./errors";
@@ -234,24 +235,7 @@ export function rowText(row: WidgetRow, now: number): string {
 		.join("");
 }
 
-/** omp's thinking-level token for the model chip's dot (the one omp's own subagent rows use). */
-export function thinkingToken(level: string): string | undefined {
-	switch (level) {
-		case "minimal":
-			return "thinkingMinimal";
-		case "low":
-			return "thinkingLow";
-		case "medium":
-			return "thinkingMedium";
-		case "high":
-			return "thinkingHigh";
-		case "xhigh":
-		case "max":
-			return "thinkingXhigh";
-		default:
-			return undefined;
-	}
-}
+export { thinkingToken };
 
 /**
  * The row as a native (TSP) `agent` node, the one omp draws for its own subagents, so a cloud thread
@@ -282,6 +266,7 @@ function nativeRow(row: WidgetRow, now: number): UiNode {
 			thinking: thinkingToken(row.thinking),
 			tool: row.tool && !waiting ? { name: row.tool.name, intent: clip(row.tool.intent, 200) || undefined, age: Number.isFinite(row.tool.at) ? Math.max(0, now - row.tool.at) : undefined } : null,
 			stats: { tools: row.tools || undefined, age: Number.isFinite(row.since) ? Math.max(0, now - row.since) : undefined },
+			retry: null,
 			badges: badges.length > 0 ? badges : undefined,
 		},
 		children,

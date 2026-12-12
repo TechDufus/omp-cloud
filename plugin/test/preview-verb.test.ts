@@ -1,10 +1,11 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
+import { asCard } from "../src/cards";
 import { writeConnectionFile, type PairedConnection } from "../src/connection";
 import { runTool, type ToolParams, type ToolResult } from "../src/tool";
 import { Cloud } from "../src/verbs";
 import { detail, summary, whoami } from "./builders";
-import { cloudEnv, fakeHost, fakePi, type FakeHost, type FakeHostOptions } from "./fakes";
+import { cloudEnv, fakeHost, fakePi, until, type FakeHost, type FakeHostOptions, type FakePi } from "./fakes";
 import { cleanup, FAST_RETRY, tmp } from "./helpers";
 import { deviceToken, fakeTls, makeCert, PAIRING_DEVICE, stopFakeServers, type SeenRequest, type TestCert } from "./tls";
 import { join } from "node:path";
@@ -56,18 +57,20 @@ function plainService(handler: (req: Request, url: URL) => Response): { origin: 
 interface Rig {
 	cloud: Cloud;
 	host: FakeHost;
+	pi: FakePi;
 	run: (args: string) => Promise<void>;
 	notes: () => string;
 }
 
-async function rig(personal: string, hostOpts: FakeHostOptions = {}, paired?: PairedConnection): Promise<Rig> {
+async function rig(personal: string, hostOpts: FakeHostOptions = {}, paired?: PairedConnection, io?: ConstructorParameters<typeof Cloud>[7]): Promise<Rig> {
 	const env = await cloudEnv(personal);
 	const home = await tmp("omp-cloud-home-");
 	const host = fakeHost({ cwd: tmpdir(), ...hostOpts });
-	const cloud = new Cloud(fakePi().pi, "/own", env, home, url => void opened.push(url), undefined, FAST_RETRY);
+	const pi = fakePi();
+	const cloud = new Cloud(pi.pi, "/own", env, home, url => void opened.push(url), undefined, FAST_RETRY, io);
 	clouds.push(cloud);
 	if (paired) await writeConnectionFile(join(env.XDG_CONFIG_HOME ?? "", "omp-cloud", "connection.json"), paired);
-	return { cloud, host, run: args => cloud.handle(args, { ...host.host, switchSession: async () => ({ cancelled: false }) }), notes: () => host.notes.map(n => n[0]).join("\n") };
+	return { cloud, host, pi, run: args => cloud.handle(args, { ...host.host, switchSession: async () => ({ cancelled: false }) }), notes: () => host.notes.map(n => n[0]).join("\n") };
 }
 
 const urlOf = (text: string): string => /http:\/\/localhost:\d+\//.exec(text)?.[0] ?? "";
@@ -112,15 +115,43 @@ describe("/cloud preview", () => {
 		await expect(fetch(b ?? "")).rejects.toThrow();
 	});
 
-	test("the TUI opens the browser; other modes only print the address", async () => {
+	test("the TUI opens beside omp in Tern (falling back to browser) and posts a persistent preview card; other modes only print the address", async () => {
 		const svc = plainService(service(["threads.preview"], () => new Response("ok")));
-		const tui = await rig(`url: ${svc.origin}\ntoken: tok\n`, { mode: "tui" });
+		const ternOpened: [string, string][] = [];
+		const tui = await rig(`url: ${svc.origin}\ntoken: tok\n`, { mode: "tui" }, undefined, {
+			openTern: async (url, how) => {
+				ternOpened.push([url, how]);
+				return { disconnect: () => {} };
+			},
+		});
 		await tui.run(`preview ${THREAD} 8000`);
-		expect(opened).toEqual([urlOf(tui.notes())]);
+		expect(tui.host.notes).toEqual([]);
+		expect(tui.pi.sent).toHaveLength(1);
+		const card = asCard(tui.pi.sent[0]?.message.details);
+		expect(card?.kind).toBe("preview");
+		if (card?.kind !== "preview") throw new Error("expected preview card");
+		expect(card).toMatchObject({ kind: "preview", thread: THREAD, port: 8000 });
+		expect(ternOpened).toEqual([[card.url, "beside"]]);
+		expect(opened).toEqual([]);
+
+		// Outside Tern, TUI falls back to the system browser and still posts the card.
+		const fallback = await rig(`url: ${svc.origin}\ntoken: tok\n`, { mode: "tui" }, undefined, { openTern: async () => null });
+		await fallback.run(`preview ${THREAD} 8001`);
+		const fallbackCard = asCard(fallback.pi.sent[0]?.message.details);
+		if (fallbackCard?.kind !== "preview") throw new Error("expected preview card");
+		expect(opened).toEqual([fallbackCard.url]);
+
+		// Card Stop button ends that preview.
+		tui.cloud.run(THREAD, { kind: "preview-stop", port: 8000 });
+		await until(() => tui.host.notes.length > 0);
+		expect(tui.host.notes.at(-1)).toEqual(["☁ stopped preview of port 8000", "info"]);
+		await expect(fetch(card.url)).rejects.toThrow();
+
 		const quiet = await rig(`url: ${svc.origin}\ntoken: tok\n`, { mode: "rpc" });
 		await quiet.run(`preview ${THREAD} 3000`);
 		expect(urlOf(quiet.notes())).not.toBe("");
-		expect(opened).toEqual([urlOf(tui.notes())]);
+		expect(quiet.pi.sent).toEqual([]);
+		expect(opened).toEqual([fallbackCard.url]);
 	});
 
 	test("a service without threads.preview is refused as version_skew and nothing listens", async () => {

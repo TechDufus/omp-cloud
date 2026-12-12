@@ -11,11 +11,11 @@ import { CloudError, cloudErrorText } from "./errors";
 import { resolveParsed, resolveRef } from "./resolve";
 import { openPath } from "@oh-my-pi/pi-coding-agent/utils/open";
 import { copyToClipboard } from "@oh-my-pi/pi-coding-agent/utils/clipboard";
-import { fullAccess, youLine } from "./access";
-import { capacityLine, readCapacity } from "./capacity";
-import { dashboardCard, DETAILS_REPLY_MAX, inventoryCard, loginCard, noticeCard, patternProviders, QUESTIONS, updateCard, type CardAct, type CardActions, type NoticeCard } from "./cards";
-import { cloudLines, knownClouds, readConfig, resolveConnection, setDefaultCloud, statusLines, tilde, type CloudConfig, type CloudsView, type Connection, type ConnectionSource, type DeliverMode, type Env } from "./config";
-import { CLOUD_SOURCES, completions, parseCommand, shortName, USAGE_CONNECT, USAGE_LOGIN, type Command, type Completion } from "./commands";
+import { fullAccess } from "./access";
+import { readCapacity } from "./capacity";
+import { dashboardCard, DETAILS_REPLY_MAX, inventoryCard, loginCard, noticeCard, previewCard, QUESTIONS, updateCard, type CardAct, type CardActions, type NoticeCard, type NoticeFact, type NoticeTable } from "./cards";
+import { cloudLines, knownClouds, readConfig, resolveConnection, setDefaultCloud, tilde, type CloudConfig, type CloudsView, type Connection, type ConnectionSource, type DeliverMode, type Env } from "./config";
+import { CLOUD_SOURCES, completions, parseCommand, shortName, USAGE_CONNECT, USAGE_LOGIN, verbHelp, type Command, type Completion } from "./commands";
 import { runConnect, type ConnectOutcome } from "./connect";
 import { readConnectionFile, type PairedConnection } from "./connection";
 import { dashboardBaseUrl, dashboardLines, mintDashboardLink, mintForwardedDashboard, openDashboardPage, type TernOpener } from "./dashboard";
@@ -25,13 +25,16 @@ import { Deliverer, launchCard, originsFromEntries, THREAD_ENTRY, threadsFromEnt
 import { devicesCard, runAccess, runDisconnect, runRevoke } from "./devices";
 import { clip, metricsLine, plural, threadHeading, threadTag, truncateText } from "./format";
 import { isRecord } from "./guards";
+import { HELP_GROUPS, HelpSheet } from "./help-sheet";
 import { DashboardForwarder } from "./forwarder";
 import { PreviewForwarder } from "./preview";
 import { HubComponent, type HubResult } from "./hub";
 import { Inbox } from "./inbox";
 import { ProgramStatus, type TerminalSink } from "./program-status";
 import { launchBatch, modelServed, sessionModelOf, type LaunchedThread } from "./launch";
-import { loginHint, loginLines, loginListLines, runLogin, serverHostOf } from "./login";
+import { loginHint, loginLines, loginListCard, loginListLines, runLogin, serverHostOf } from "./login";
+import { StatusSheet, statusPlainLines, type CloudStatusData, type StatusSheetAction } from "./status-sheet";
+import { span } from "./ui";
 import { PairComponent, type PairOutcome } from "./pair";
 import { refusePairingCode } from "./pairing";
 import { applyPull, isClean, notInRepository, pullBundle, threadBranch, type Applied } from "./pull";
@@ -92,14 +95,33 @@ function errorText(e: unknown): string {
 function showCard(t: ThreadDetail): NoticeCard {
 	const latest = [...t.turns].reverse().find(x => x.state === "done" || x.state === "failed");
 	const lines = t.name ? [t.title] : [];
+	const facts: NoticeFact[] = [];
+	const notes: NonNullable<NoticeCard["notes"]> = [];
+	if (t.name && t.title) facts.push({ k: "Title", v: t.title });
 	const used = metricsLine(t.metrics);
-	if (used !== "") lines.push(used);
-	if (t.error) lines.push(`error: ${clip(t.error, 200)}`);
-	if (t.question) lines.push(`? ${clip(t.question.text, 160)}${t.question.remaining > 1 ? ` (+${t.question.remaining - 1} more)` : ""}`);
-	lines.push(resultLine(t.result));
+	if (used !== "") {
+		lines.push(used);
+		facts.push({ k: "Usage", v: used });
+	}
+	if (t.error) {
+		lines.push(`error: ${clip(t.error, 200)}`);
+		notes.push({ text: `error: ${clip(t.error, 200)}`, tone: "error" });
+	}
+	if (t.question) {
+		const q = `? ${clip(t.question.text, 160)}${t.question.remaining > 1 ? ` (+${t.question.remaining - 1} more)` : ""}`;
+		lines.push(q);
+		notes.push({ text: q, tone: "warning" });
+	}
+	const res = resultLine(t.result);
+	lines.push(res);
+	facts.push({ k: "Result", v: res.replace(/^result:\s*/, ""), mono: t.result !== null });
 	const body = latest ? truncateText(latest.state === "failed" ? latest.error : latest.reply, DETAILS_REPLY_MAX) : "";
 	const state = t.archivedAt ? "archived" : t.phase;
-	return noticeCard(t.id, `${threadHeading(t)} · ${t.id} · ${state} · ${plural(t.turns.length, "turn")} · ${t.model || "fallback model"}`, lines, body);
+	return noticeCard(t.id, `${threadHeading(t)} · ${t.id} · ${state} · ${plural(t.turns.length, "turn")} · ${t.model || "fallback model"}`, lines, body, {
+		facts,
+		notes,
+		...(t.phase === "failed" || t.error ? { tone: "error" as const } : t.question ? { tone: "warning" as const } : {}),
+	});
 }
 
 /** What a message to an archived thread does first. */
@@ -114,10 +136,70 @@ function pullCard(thread: string, p: PullResult): NoticeCard {
 	const lines = [stats.filter(Boolean).join(" · "), ...p.subjects.map(s => `  ${s}`)];
 	const more = (p.commits ?? 0) - p.subjects.length;
 	if (more > 0) lines.push(`  and ${more} more`);
-	if (p.session.kind === "saved") lines.push(`session saved · /cloud resume ${shortName(thread)} continues it`);
-	else if (p.session.kind === "failed") lines.push(`session not saved: ${clip(p.session.reason, 200)}`);
+	const facts: NoticeFact[] = [
+		{ k: "Branch", v: `${p.branch} @ ${p.head.slice(0, 8)}`, mono: true },
+		{ k: "Changes", v: stats.filter(Boolean).join(" · ") },
+	];
+	const notes: NonNullable<NoticeCard["notes"]> = p.subjects.map(s => ({ text: `• ${s}`, tone: "muted" as const }));
+	if (more > 0) notes.push({ text: `and ${more} more`, tone: "muted" });
+	if (p.session.kind === "saved") {
+		lines.push(`session saved · /cloud resume ${shortName(thread)} continues it`);
+		facts.push({ k: "Session", v: `saved · /cloud resume ${shortName(thread)} continues it`, tone: "success" });
+	} else if (p.session.kind === "failed") {
+		lines.push(`session not saved: ${clip(p.session.reason, 200)}`);
+		facts.push({ k: "Session", v: `not saved: ${clip(p.session.reason, 200)}`, tone: "warning" });
+	}
 	lines.push(`next: ${p.next}`);
-	return noticeCard(thread, `Pulled ${p.branch} @ ${p.head.slice(0, 8)}`, lines);
+	facts.push({ k: "Next", v: p.next, mono: true });
+	return noticeCard(thread, `Pulled ${p.branch} @ ${p.head.slice(0, 8)}`, lines, "", { facts, notes, tone: "success" });
+}
+
+/** Structured transcript card for `/cloud use` with no arguments (TUI). */
+function cloudsCard(view: CloudsView): NoticeCard {
+	const rows: NoticeTable["rows"] = view.known.map(c => {
+		const active = c.source === view.active;
+		return {
+			id: c.source,
+			cells: {
+				cloud: active ? [span(c.source, "accent strong"), span(view.chosen ? "  this session" : "  active", "accent")] : [span(c.source, "strong")],
+				url: c.url ? [span(c.url, "mono")] : [span("unusable", "warning")],
+				source: [span(c.where, "muted")],
+			},
+		};
+	});
+	const table: NoticeTable | undefined =
+		rows.length === 0
+			? undefined
+			: {
+					cols: [
+						{ id: "cloud", head: "Cloud", priority: 5 },
+						{ id: "url", head: "Address", priority: 4 },
+						{ id: "source", head: "Source", grow: 1, priority: 3 },
+					],
+					rows,
+				};
+	const notes: NonNullable<NoticeCard["notes"]> = [];
+	if (rows.length === 0) notes.push({ text: "No clouds configured on this machine. Run /cloud connect <code | user@host> to pair one.", tone: "muted" });
+	else if (view.known.some(c => c.source !== view.active)) notes.push({ text: "Switch with /cloud use <cloud> (this session) or /cloud use <cloud> --default (new sessions).", tone: "muted" });
+	return noticeCard("", "Configured clouds", view.lines, "", { ...(table ? { table } : {}), notes });
+}
+
+/** Structured transcript card for `/cloud help` when overlays are unavailable. */
+function helpCard(): NoticeCard {
+	const [title = "", ...rows] = helpLines();
+	const table: NoticeTable = {
+		cols: [
+			{ id: "command", head: "Command", priority: 5 },
+			{ id: "action", head: "Action", grow: 1, priority: 4 },
+		],
+		rows: HELP_GROUPS.flatMap(g =>
+			g.rows.map(r => ({
+				id: r.verb,
+				cells: { command: [span(r.usage, "code")], action: verbHelp(r.verb) },
+			})),
+		),
+	};
+	return noticeCard("", title, rows, "", { table });
 }
 
 /** What a handoff started. */
@@ -602,11 +684,7 @@ export class Cloud implements CardActions, ToolCloud {
 			ctx.ui.notify(parsed.message, "error");
 			return;
 		}
-		if (parsed.kind === "help") {
-			const [title = "", ...rows] = helpLines();
-			this.#deliver.post(ctx, noticeCard("", title, rows));
-			return;
-		}
+		if (parsed.kind === "help") return this.#help(ctx);
 		if (parsed.kind === "unwatch") {
 			if (this.#watcher) this.#watcher.unwatch();
 			else {
@@ -631,7 +709,12 @@ export class Cloud implements CardActions, ToolCloud {
 		}
 		if (parsed.kind === "use") {
 			if (parsed.cloud === undefined) {
-				ctx.ui.notify(`☁ ${(await this.clouds(ctx)).lines.join("\n  ")}`, "info");
+				const view = await this.clouds(ctx);
+				if (ctx.mode === "tui") {
+					this.#deliver.post(ctx, cloudsCard(view));
+					return;
+				}
+				ctx.ui.notify(`☁ ${view.lines.join("\n  ")}`, "info");
 				return;
 			}
 			if (parsed.makeDefault) return this.#useAsDefault(ctx, parsed.cloud);
@@ -648,7 +731,16 @@ export class Cloud implements CardActions, ToolCloud {
 		if (parsed.kind === "login") {
 			if (parsed.provider === "") {
 				const who = await s.client.whoami();
-				ctx.ui.notify(who.capabilities.includes("logins.list") ? loginListLines(await s.client.logins()).join("\n") : USAGE_LOGIN, "info");
+				if (!who.capabilities.includes("logins.list")) {
+					ctx.ui.notify(USAGE_LOGIN, "info");
+					return;
+				}
+				const list = await s.client.logins();
+				if (ctx.mode === "tui") {
+					this.#deliver.post(ctx, loginListCard(list));
+					return;
+				}
+				ctx.ui.notify(loginListLines(list).join("\n"), "info");
 				return;
 			}
 			await this.#loginFlow(ctx, s, parsed.provider);
@@ -760,12 +852,30 @@ export class Cloud implements CardActions, ToolCloud {
 		}
 	}
 
-	/**
-	 * The cloud this session talks to and as whom (its name, version, your access, updates, capacity), then the connection and
-	 * where it came from (never a token), the other clouds, and what the cloud can run. Reported even when the service is
-	 * unreachable: then only the connection rows and the error.
-	 */
-	async #status(ctx: Host): Promise<void> {
+	/** `/cloud help`: a modal reference sheet in a TUI (modeled on omp's `/hotkeys`), else a structured card. */
+	async #help(ctx: Host): Promise<void> {
+		const custom = ctx.ui.custom?.bind(ctx.ui);
+		if (ctx.mode === "tui" && custom) {
+			const made: HelpSheet[] = [];
+			try {
+				await custom<void>(
+					(ui, theme, _keybindings, done) => {
+						const sheet = new HelpSheet({ done: () => done(undefined), screen: { rows: () => ui.size().rows, theme } });
+						made.push(sheet);
+						return sheet.view;
+					},
+					{ overlay: true },
+				);
+			} catch (e) {
+				if (made.length > 0) throw e;
+			}
+			if (made.length > 0) return;
+		}
+		this.#deliver.post(ctx, helpCard());
+	}
+
+	/** Gathers everything `/cloud status` displays, even when the service is unreachable or unconfigured. */
+	async #readStatus(ctx: Host): Promise<CloudStatusData> {
 		const { cfg } = await this.#config(ctx);
 		let conn: Connection | undefined;
 		let failure: unknown;
@@ -785,35 +895,70 @@ export class Cloud implements CardActions, ToolCloud {
 				failure = e;
 			}
 		}
-		const lines = [who ? ["☁ omp-cloud", who.service.name, who.service.version === "" ? "" : `omp-cloud ${who.service.version}`].filter(part => part !== "").join(" · ") : "☁ omp-cloud"];
-		if (who) {
-			lines.push(`  you: ${youLine(who)}`);
-			const updating = who.update ? updateLine(who.update, fullAccess(who)) : undefined;
-			if (who.update && updating) lines.push(`  updates: ${who.update.mode} · ${updating}`);
-			if (capacity) lines.push(`  capacity: ${capacityLine(capacity)}`);
-		}
-		lines.push(...statusLines(cfg, conn));
 		const known = await knownClouds(cfg);
 		const chosen = this.#targetOf(ctx) !== undefined;
-		if (known.length > 1 || chosen) {
-			lines.push(...cloudLines(cfg, known, conn?.source, chosen).map(l => `  ${l}`));
-			if (known.some(c => c.source !== conn?.source)) lines.push("  switch: /cloud use <cloud> (this session) · /cloud use <cloud> --default (new sessions)");
-		}
-		if (!conn || !who) {
-			ctx.ui.notify([...lines, `  ${errorText(failure)}`].join("\n"), "error");
+		const sessionModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
+		const thinking = this.#pi.getThinkingLevel() ?? "";
+		return {
+			cfg,
+			conn,
+			who,
+			capacity,
+			known,
+			chosen,
+			sessionModel,
+			thinking,
+			failure: !conn || !who ? errorText(failure) : "",
+		};
+	}
+
+	/**
+	 * The cloud this session talks to and as whom (its name, version, your access, updates, capacity), then the connection and
+	 * where it came from (never a token), the other clouds, and what the cloud can run. In the interactive TUI opens a
+	 * modal status sheet (modeled on omp's `/session`, never a short-lived toast); outside the TUI notifies with the plain lines.
+	 */
+	async #status(ctx: CommandHost): Promise<void> {
+		const data = await this.#readStatus(ctx);
+		if (ctx.mode === "tui") {
+			const custom = ctx.ui.custom?.bind(ctx.ui);
+			if (custom) {
+				const made: StatusSheet[] = [];
+				let action: StatusSheetAction | undefined;
+				try {
+					action = await custom<StatusSheetAction | undefined>(
+						(ui, theme, _keybindings, done) => {
+							const sheet = new StatusSheet({
+								initial: data,
+								load: () => this.#readStatus(ctx),
+								copy: value => this.#copy(value),
+								done,
+								screen: { rows: () => ui.size().rows, theme },
+							});
+							made.push(sheet);
+							return sheet.view;
+						},
+						{ overlay: true },
+					);
+				} catch (e) {
+					if (made.length > 0) throw e;
+				} finally {
+					for (const sheet of made) sheet.dispose();
+				}
+				if (made.length > 0) {
+					if (action === "hub") return this.#hub(ctx, await this.#session(ctx, "quick"));
+					if (action === "dashboard") return this.#dashboard(ctx, await this.#session(ctx, "quick"));
+					if (action === "update") return this.#updateCommand(ctx, await this.#session(ctx, "quick"));
+					return;
+				}
+			}
+			// A TUI host without overlay support still gets a persistent card instead of a transient toast.
+			const { lines, ok } = statusPlainLines(data);
+			const [title = "☁ omp-cloud", ...rest] = lines;
+			this.#deliver.post(ctx, noticeCard("", title, rest, "", { tone: ok ? "info" : "error" }));
 			return;
 		}
-		const providers = patternProviders(who.modelPatterns);
-		const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
-		const thinking = this.#pi.getThinkingLevel();
-		lines.push(
-			`  runs: ${providers.length > 0 ? providers.join(", ") : `no providers yet (${loginHint("<provider>", serverHostOf(conn.paired), fullAccess(who))})`}`,
-			model === ""
-				? `  a handoff from here runs: the service's fallback model, ${who.defaultModel || "none"}`
-				: `  a handoff from here runs: ${model}${thinking ? ` (thinking ${thinking})` : ""}, this session's model`,
-			`  fallback for requests that name no model: ${who.defaultModel || "none"} · omp ${who.ompVersion || "?"}`,
-		);
-		ctx.ui.notify(lines.join("\n"), "info");
+		const { lines, ok } = statusPlainLines(data);
+		ctx.ui.notify(lines.join("\n"), ok ? "info" : "error");
 	}
 
 	// -----------------------------------------------------------------------
@@ -865,25 +1010,29 @@ export class Cloud implements CardActions, ToolCloud {
 				throw new CloudError({ code: "forbidden", message: `the user did not confirm connecting to ${o.target}`, retriable: false, outcomeKnown: true });
 			}
 		}
-		const card = await runConnect(o, { connectionFile: cfg.connectionFile, ui: ctx.ui, signal: how.signal });
+		const card = await runConnect(o, { connectionFile: cfg.connectionFile, ui: ctx.ui, signal: how.signal, tui: ctx.mode === "tui" });
 		const paired = await readConnectionFile(cfg.connectionFile);
 		if (!paired) throw new UserError(`☁ connected, but ${tilde(cfg.connectionFile, cfg.home)} cannot be read back`);
+		const appendNote = (line: string, tone: "success" | "muted" | "warning"): void => {
+			card.lines.push(line);
+			card.notes = [...(card.notes ?? []), { text: line, tone }];
+		};
 		let using = false;
 		if (this.#sessionThreads(ctx).size === 0) {
 			try {
 				await this.#switchCloud(ctx, "paired");
 				using = true;
-				card.lines.push("this session uses it now");
+				appendNote("this session uses it now", "success");
 			} catch (e) {
-				card.lines.push(`this session keeps its cloud: ${errorText(e)}`);
+				appendNote(`this session keeps its cloud: ${errorText(e)}`, "warning");
 			}
 		} else {
 			const current = await resolveConnection(cfg, this.#targetOf(ctx)).catch(() => undefined);
-			card.lines.push(`this session keeps ${current?.source ?? "its cloud"}: it already works with threads there`);
+			appendNote(`this session keeps ${current?.source ?? "its cloud"}: it already works with threads there`, "muted");
 		}
 		if (cfg.url !== undefined && !(cfg.use === "paired" && cfg.urlFrom !== "env")) {
 			const where = cfg.urlFrom === "env" ? "OMP_CLOUD_URL" : `url in ${tilde(cfg.personalFile, cfg.home)}`;
-			card.lines.push(`new sessions on this machine still use ${where}: /cloud use paired --default makes this pairing the default`);
+			appendNote(`new sessions on this machine still use ${where}: /cloud use paired --default makes this pairing the default`, "muted");
 		}
 		this.#deliver.post(ctx, card);
 		return { lines: card.lines, using, server: serverHostOf(paired) ?? paired.server.fingerprint, device: paired.device.name };
@@ -1027,13 +1176,21 @@ export class Cloud implements CardActions, ToolCloud {
 		return this.#previewFor(await this.#session(ctx, "full"), thread, port).url;
 	}
 
-	/** `/cloud preview <id> <port>`: relays a port of the thread's VM to a loopback address of this machine and opens it in the TUI's browser. */
+	/**
+	 * `/cloud preview <id> <port>`: relays a port of the thread's VM to a loopback address of this machine. In the
+	 * interactive TUI opens it beside omp in Tern (falling back to the system browser) and leaves a persistent card with
+	 * Open, Open in browser, Copy URL and Stop actions; outside the TUI prints the address without opening a browser.
+	 */
 	async #preview(ctx: Host, s: Session, thread: string, port: number): Promise<void> {
 		await s.client.requireCapability("threads.preview");
 		const url = this.#previewFor(s, thread, port).url;
-		ctx.ui.notify([`☁ preview of port ${port} on ${this.#tag(thread)}: ${url}`, "  /cloud preview stop ends it"].join("\n"), "info");
-		// Only the interactive TUI opens a browser: never RPC or print mode. The address was printed either way.
-		if (ctx.mode === "tui") this.#open(url);
+		if (ctx.mode !== "tui") {
+			ctx.ui.notify([`☁ preview of port ${port} on ${this.#tag(thread)}: ${url}`, "  /cloud preview stop ends it"].join("\n"), "info");
+			return;
+		}
+		const known = this.#threads.find(t => t.id === thread);
+		await this.#openDashboardUrl(url, "auto");
+		this.#deliver.post(ctx, previewCard(thread, known?.name ?? "", port, url));
 	}
 
 	// -----------------------------------------------------------------------
@@ -1202,6 +1359,22 @@ export class Cloud implements CardActions, ToolCloud {
 			if (act.kind === "dashboard-open") return await this.#openDashboard(s, "auto");
 			if (act.kind === "dashboard-browser") return await this.#openDashboard(s, "browser");
 			if (act.kind === "dashboard-copy") return await this.#copyDashboardLink(ctx, s);
+			if (act.kind === "preview-stop") {
+				const stopped = this.stopPreviews(thread, act.port);
+				ctx.ui.notify(stopped === 0 ? `☁ preview of port ${act.port} is already stopped` : `☁ stopped preview of port ${act.port}`, "info");
+				return;
+			}
+			if (act.kind === "preview-open" || act.kind === "preview-browser" || act.kind === "preview-copy") {
+				await s.client.requireCapability("threads.preview");
+				const url = this.#previewFor(s, thread, act.port).url;
+				if (act.kind === "preview-copy") {
+					await this.#copy(url);
+					ctx.ui.notify(`☁ copied preview URL (${url})`, "info");
+					return;
+				}
+				await this.#openDashboardUrl(url, act.kind === "preview-browser" ? "browser" : "auto");
+				return;
+			}
 			const known = (await this.#threadList(s)).find(t => t.id === thread);
 			if (!known) throw new UserError(`☁ ${shortName(thread)} no longer exists`);
 			switch (act.kind) {

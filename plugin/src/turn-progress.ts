@@ -14,6 +14,8 @@ import type { ThreadEvent, ThreadMetrics } from "./types";
 
 /** Calls `recentTools` keeps, as omp's own executor does. */
 const RECENT_CALLS = 5;
+/** Newest non-blank assistant lines kept (newest first), matching omp's observer for Tern's Tray. */
+const RECENT_OUTPUT = 5;
 
 /** A tool call in flight, with what omp previews of it. */
 interface Call {
@@ -43,6 +45,7 @@ export class TurnProgress {
 	#started = 0;
 	readonly #active = new Map<string, Call>();
 	#recent: AgentProgress["recentTools"] = [];
+	#outputLines: string[] = [];
 	#lastIntent: string | undefined;
 	#requests = 0;
 	#input = 0;
@@ -65,7 +68,23 @@ export class TurnProgress {
 				return this.#end(e);
 			case "usage":
 				return this.#usage(e);
+			case "assistant":
+				return this.#assistant(e);
 		}
+	}
+
+	#assistant(e: ThreadEvent): void {
+		for (const raw of e.text.split("\n")) {
+			const line = raw.trim();
+			if (line === "") continue;
+			this.#outputLines.unshift(line);
+			if (this.#outputLines.length > RECENT_OUTPUT) this.#outputLines.length = RECENT_OUTPUT;
+		}
+	}
+
+	/** Newest non-blank assistant lines produced in this turn (newest first), for `AgentProgress.recentOutput`. */
+	recentOutput(): string[] {
+		return [...this.#outputLines];
 	}
 
 	#start(e: ThreadEvent): void {

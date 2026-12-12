@@ -105,7 +105,7 @@ describe("HubComponent", () => {
 
 	test("a plain terminal shows every key the hub takes: selection, each action and close", async () => {
 		const { hub } = await make(threads);
-		expect(rowOf(hub, "Select")).toMatch(/Select up down\s+Open o\s+Send s\s+Answer a\s+Pull p\s+Resume r\s+Stop x\s+Delete d\s+Close escape/);
+		expect(rowOf(hub, "Select")).toMatch(/Select up down\s+\[ Open O \]\s+\[ Send S \]\s+\[ Answer A \]\s+\[ Pull P \]\s+\[ Resume R \]\s+\[ Stop X \]\s+\[ Delete D \]\s+\[ Close ⎋ \]/);
 	});
 
 	test("in a terminal shorter than the hub, the selected thread's detail gives way and the key row stays on screen", async () => {
@@ -116,7 +116,7 @@ describe("HubComponent", () => {
 		const drawn = rows(hub);
 		expect(drawn.length).toBeLessThanOrEqual(30);
 		expect(drawn.join("\n")).toContain("… more of this thread: o opens it");
-		expect(rowOf(hub, "Select")).toContain("Close escape");
+		expect(rowOf(hub, "Select")).toContain("Close ⎋");
 		const tall = new HubComponent({ api: { whoami: async () => whoami(), listThreads: async () => threads, thread: async id => detailOf(threads.find(x => x.id === id) ?? threads[0]!), events: new Feed().source }, done: () => {}, now: () => NOW, inbox: new Inbox(), screen: { rows: () => 200, theme: PLAIN_THEME } });
 		await tall.refresh();
 		expect(shown(tall)).not.toContain("… more of this thread");
@@ -146,7 +146,7 @@ describe("HubComponent", () => {
 			const { hub, results } = await make(threads, { whoami: async () => ready() });
 			const text = shown(hub);
 			expect(text).toContain("update 0.5.1 ready");
-			expect(text).toMatch(/Update u/);
+			expect(text).toMatch(/Update U/);
 			expect(press(hub.view, "u")).toBe(true);
 			expect(results).toEqual([{ action: "update", thread: "", label: "" }]);
 		});
@@ -192,7 +192,7 @@ describe("HubComponent", () => {
 		expect(text).toContain("Latest — turn 2 done: Added Greet");
 		expect(text).toContain("line one");
 		expect(text).toContain("line two");
-		for (const label of ["Open o", "Send s", "Answer a", "Pull p", "Resume r", "Stop x", "Delete d", "Close escape"]) expect(text).toContain(label);
+		for (const label of ["[ Open O ]", "[ Send S ]", "[ Answer A ]", "[ Pull P ]", "[ Resume R ]", "[ Stop X ]", "[ Delete D ]", "[ Close ⎋ ]"]) expect(text).toContain(label);
 	});
 
 	test("a failed thread shows its error", async () => {
@@ -503,12 +503,14 @@ const roles = (root: Tree): string[] => walk(root).flatMap(n => (typeof n.p?.rol
 const action = (act: string) => ({ type: "action" as const, key: `actions/${act}`, act, mods: [] });
 
 describe("HubComponent as nodes", () => {
-	test("is one sheet of its own, headed with the plugin's name, with no rows node anywhere", async () => {
+	test("is one modal sheet of its own, headed with the plugin's name, with native buttons and no rows node anywhere", async () => {
 		const { hub } = await make(threads);
 		const root = tree(hub.view);
 		expect(root.k).toBe("overlay");
-		expect(root.p).toMatchObject({ role: "omp.overlay.cloud", head: "☁ omp-cloud" });
+		expect(root.p).toMatchObject({ role: "omp.overlay.cloud", modal: true, head: "☁ omp-cloud" });
 		expect(byRole(root, "omp.cloud.hub")).toBeDefined();
+		expect(walk(root).filter(n => n.k === "button" && n.p?.role === "omp.btn").length).toBeGreaterThanOrEqual(8);
+		expect(byRole(root, "omp.actions")?.p?.wrap).toBe(true);
 		expect(walk(root).filter(n => n.k === "rows")).toEqual([]);
 	});
 

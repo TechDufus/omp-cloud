@@ -9,7 +9,7 @@
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { MessageRenderer } from "@oh-my-pi/pi-coding-agent";
 import { computed, nativeRendering, nativeSupports, signal } from "@oh-my-pi/pi-tui";
-import type { TspCardStatus, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspCardStatus, TspTableColumn, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { agentNode, contextStats, childAgentNodes, type CloudAgentView, LIVE_AGENTS, progressStats, progressTool, threadAgentView } from "./agent-node";
 import { type CloudJobThread, cloudJobId, shortDate } from "./cloud-job";
 import { CARD_TYPE } from "./conversation";
@@ -18,7 +18,7 @@ import { clip, diffstat, formatCost, formatTokens, phaseIcon, plural, prLine, pu
 import { isRecord } from "./guards";
 import { repoKey, repoLabel, type RepoRef } from "./repo-key";
 import type { Login, PendingQuestion, Question, QuestionOption, ThreadActivity, ThreadEvent, ThreadMetrics, ThreadOrigin, ThreadPhase, ThreadResult, ThreadSummary, TurnState, Whoami } from "./types";
-import { type Child, card, col, compact, item, kv, list, md, node, row, span, stableKey, text, type TspSpan, type UiHandlers, type UiNode } from "./ui";
+import { actionButton as uiButton, type Child, card, col, compact, item, kv, list, md, node, row, span, stableKey, text, type TspSpan, type UiHandlers, type UiNode } from "./ui";
 import { overflowText } from "./watch";
 
 export { CARD_TYPE };
@@ -247,14 +247,36 @@ export interface InventoryCard {
 	more: number;
 }
 
-/** One-shot command output (`/cloud help`, `show`, `pull`) that must stay in the transcript. */
+/** One structured key/value fact on a {@link NoticeCard}. */
+export interface NoticeFact {
+	k: string;
+	v: string;
+	tone?: TspTone;
+	mono?: boolean;
+}
+
+/** One structured table on a {@link NoticeCard}. */
+export interface NoticeTable {
+	cols: TspTableColumn[];
+	rows: { id: string; cells: Record<string, TspText> }[];
+}
+
+/** One-shot command output (`/cloud help`, `show`, `pull`, `devices`, `login`, `use`) that must stay in the transcript. */
 export interface NoticeCard extends CardBase {
 	kind: "notice";
 	title: string;
-	/** Plain rows under the title; columns are kept. */
+	/** Plain rows under the title; always kept for plain text, model context and backward compatibility. */
 	lines: string[];
 	/** Markdown shown below the lines; "" for none. */
 	body: string;
+	/** Optional structured key/value grid rendered in place of mono `lines`. */
+	facts?: NoticeFact[];
+	/** Optional structured table rendered in place of mono `lines`. */
+	table?: NoticeTable;
+	/** Optional short notes shown below `facts`/`table`. */
+	notes?: { text: string; tone?: TspTone }[];
+	/** Optional semantic tone for the card frame. */
+	tone?: TspTone;
 }
 
 /** `omp-cloud <version> is ready`: the owner's card with a Restart to update button (Tern); a terminal UI shows `/cloud update`. */
@@ -265,7 +287,7 @@ export interface UpdateCard extends CardBase {
 	notes: string;
 }
 
-export type CardDetails = LaunchCard | TurnCard | QuestionCard | InventoryCard | NoticeCard | UpdateCard | LoginCard | DashboardCard;
+export type CardDetails = LaunchCard | TurnCard | QuestionCard | InventoryCard | NoticeCard | UpdateCard | LoginCard | DashboardCard | PreviewCard;
 
 /** The dashboard notice (`/cloud dashboard`): stays in the transcript with actions that mint a fresh one-time sign-in link on click. Never stores a code. */
 export interface DashboardCard extends CardBase {
@@ -277,6 +299,20 @@ export interface DashboardCard extends CardBase {
 /** The card of `/cloud dashboard`: origin "user", thread "", non-secret base URL. */
 export function dashboardCard(url: string): DashboardCard {
 	return { v: CARD_VERSION, kind: "dashboard", origin: "user", thread: "", url };
+}
+
+/** The preview notice (`/cloud preview <id> <port>`): stays in the transcript like {@link DashboardCard} with actions to open, copy or stop the preview. */
+export interface PreviewCard extends ThreadCardBase {
+	kind: "preview";
+	/** The forwarded port in the VM. */
+	port: number;
+	/** The local loopback URL (`http://localhost:<lp>/`). */
+	url: string;
+}
+
+/** The card of `/cloud preview`: origin "user", thread id + name, VM port, loopback URL. */
+export function previewCard(thread: string, name: string, port: number, url: string): PreviewCard {
+	return { v: CARD_VERSION, kind: "preview", origin: "user", thread, name, port, url };
 }
 
 /** A provider sign-in that waits for the owner (`/cloud login`); the card keeps the link in the transcript. The model's `content` never carries the URL or the code. */
@@ -302,7 +338,7 @@ function loginTitle(d: LoginCard): string {
 	return `☁ Sign the cloud broker in to ${d.provider}`;
 }
 
-const KINDS: readonly string[] = ["launch", "turn", "question", "inventory", "notice", "update", "login", "dashboard"];
+const KINDS: readonly string[] = ["launch", "turn", "question", "inventory", "notice", "update", "login", "dashboard", "preview"];
 
 /** The card a message carries, or undefined for a message of another shape or version (other plugin builds, other extensions); the host then renders its `content`. */
 export function asCard(details: unknown): CardDetails | undefined {
@@ -310,7 +346,15 @@ export function asCard(details: unknown): CardDetails | undefined {
 	if (typeof details.kind !== "string" || !KINDS.includes(details.kind)) return undefined;
 	if (details.origin !== "user" && details.origin !== "tool") return undefined;
 	if (details.kind === "notice") {
-		const ok = typeof details.thread === "string" && typeof details.title === "string" && typeof details.body === "string" && Array.isArray(details.lines) && details.lines.every(l => typeof l === "string");
+		const ok =
+			typeof details.thread === "string" &&
+			typeof details.title === "string" &&
+			typeof details.body === "string" &&
+			Array.isArray(details.lines) &&
+			details.lines.every(l => typeof l === "string") &&
+			(details.facts === undefined || (Array.isArray(details.facts) && details.facts.every(f => isRecord(f) && typeof f.k === "string" && typeof f.v === "string"))) &&
+			(details.table === undefined || (isRecord(details.table) && Array.isArray(details.table.cols) && Array.isArray(details.table.rows))) &&
+			(details.notes === undefined || (Array.isArray(details.notes) && details.notes.every(n => isRecord(n) && typeof n.text === "string")));
 		if (!ok) return undefined;
 	}
 	if (details.kind === "login") {
@@ -319,6 +363,16 @@ export function asCard(details: unknown): CardDetails | undefined {
 	}
 	if (details.kind === "dashboard") {
 		const ok = typeof details.thread === "string" && typeof details.url === "string";
+		if (!ok) return undefined;
+	}
+	if (details.kind === "preview") {
+		const ok =
+			typeof details.thread === "string" &&
+			typeof details.name === "string" &&
+			typeof details.port === "number" &&
+			Number.isInteger(details.port) &&
+			details.port > 0 &&
+			typeof details.url === "string";
 		if (!ok) return undefined;
 	}
 	return details as unknown as CardDetails;
@@ -432,8 +486,26 @@ export function questionCard(origin: ThreadOrigin, thread: string, name: string,
 }
 
 /** `thread` is the thread the lines and body quote ("" when the notice only carries this plugin's own text). */
-export function noticeCard(thread: string, title: string, lines: string[], body = ""): NoticeCard {
-	return { v: CARD_VERSION, kind: "notice", origin: "user", thread, title, lines, body };
+export function noticeCard(
+	thread: string,
+	title: string,
+	lines: string[],
+	body = "",
+	extra: Pick<NoticeCard, "facts" | "table" | "notes" | "tone"> = {},
+): NoticeCard {
+	return {
+		v: CARD_VERSION,
+		kind: "notice",
+		origin: "user",
+		thread,
+		title,
+		lines,
+		body,
+		...(extra.facts && extra.facts.length > 0 ? { facts: extra.facts } : {}),
+		...(extra.table ? { table: extra.table } : {}),
+		...(extra.notes && extra.notes.length > 0 ? { notes: extra.notes } : {}),
+		...(extra.tone ? { tone: extra.tone } : {}),
+	};
 }
 
 /** Release notes shown on an update card are cut to this many characters. */
@@ -704,6 +776,8 @@ export function cardContent(d: CardDetails): string {
 			return `[cloud] omp-cloud ${d.version} is ready to install on the cloud service. The owner installs it with /cloud update or the card's Restart to update button; nothing to do unless the user asks.`;
 		case "dashboard":
 			return "[cloud] The owner opened the omp-cloud dashboard. Nothing to do unless the user asks.";
+		case "preview":
+			return `[cloud] The owner opened preview of port ${d.port} on ${threadLabel(d)} (${d.url}). Nothing to do unless the user asks.`;
 	}
 }
 
@@ -812,6 +886,8 @@ export function cardPlain(d: CardDetails): string[] {
 			return [`☁ omp-cloud ${d.version} is ready`, "Downloaded and verified: restarting the service installs it.", ...(d.notes ? ["", ...d.notes.split("\n")] : []), "/cloud update"];
 		case "dashboard":
 			return [`☁ Dashboard available at ${d.url}`, "/cloud dashboard"];
+		case "preview":
+			return [`☁ Preview of port ${d.port} on ${threadLabel(d)}: ${d.url}`, "/cloud preview stop"];
 	}
 }
 
@@ -1052,9 +1128,23 @@ function loginLinks(url: string, target: string | undefined): UiNode[] {
 	return [text([span(LOGIN_LINK, "link", { href: target })], { href: target, actions: { click: "open", menu: ["open", "copy"] }, title: LOGIN_LINK }, "link"), copy];
 }
 
-/** A login that waits for the owner: the sign-in page as a link plus the whole URL for copying, the code and what to do there. */
+/** A login that waits for the owner: in Tern a card with copyable code and URL plus Open action; in a terminal compact links that wrap cleanly. */
 function loginNode(d: LoginCard): UiNode {
 	const target = linkTarget(d.url);
+	if (nativeRendering()) {
+		const body = compact<UiNode>([
+			d.instructions === "" ? undefined : text([span(d.instructions, "muted")], { wrap: "word" }, "instructions"),
+			d.userCode === ""
+				? undefined
+				: row(
+						[text([span("code ", "muted"), span(d.userCode, "mono strong")], { wrap: "none" }, "value"), node("icon", { name: "copy", aria: "Copy code" }, undefined, "ic")],
+						{ role: "omp.login.code", gap: "sm", align: "center", actions: { click: "copy" }, href: d.userCode, title: "Copy code" },
+						"code",
+					),
+			...loginLinks(d.url, target),
+		]);
+		return card({ role: "omp.cloud.login", tone: "accent", status: "pending", head: [span(loginTitle(d), "accent strong")] }, body, "card");
+	}
 	const rows = compact<UiNode | (() => UiNode[])>([
 		text([span(loginTitle(d), "accent strong")], { wrap: "word" }),
 		d.instructions === "" ? undefined : text([span(d.instructions, "muted")], { wrap: "word" }),
@@ -1064,10 +1154,30 @@ function loginNode(d: LoginCard): UiNode {
 	return col(rows, { role: "omp.cloud.login", gap: "xs" });
 }
 
-/** One-shot command output: the title, the rows with their columns, the markdown body. */
+/** One-shot command output: structured facts and/or table when supplied, else monospace rows, plus optional notes and markdown body. */
 function noticeNode(d: NoticeCard): UiNode {
-	const rows = compact([d.lines.length > 0 ? text([span(d.lines.join("\n"), "mono")], { wrap: "word" }, "lines") : undefined, d.body ? md(d.body, undefined, "body") : undefined]);
-	return card({ role: "omp.cloud.card", head: [span(d.title, "accent strong")] }, rows, "card");
+	const structured = Boolean((d.facts && d.facts.length > 0) || d.table);
+	const factsNode =
+		d.facts && d.facts.length > 0
+			? kv(
+					d.facts.map(f => {
+						const style = [f.tone, f.mono ? "mono" : undefined].filter(Boolean).join(" ");
+						return [f.k, style ? [span(f.v, style)] : f.v] as const;
+					}),
+					{ layout: "grid" },
+					"facts",
+				)
+			: undefined;
+	const tableNode = d.table ? node("table", { cols: d.table.cols, rows: d.table.rows }, undefined, "table") : undefined;
+	const noteNodes = (d.notes ?? []).map((n, i) => text([span(n.text, n.tone ?? "muted")], { wrap: "word" }, `note-${i}`));
+	const rows = compact([
+		factsNode,
+		tableNode,
+		...noteNodes,
+		!structured && d.lines.length > 0 ? text([span(d.lines.join("\n"), "mono")], { wrap: "word" }, "lines") : undefined,
+		d.body ? md(d.body, undefined, "body") : undefined,
+	]);
+	return card({ role: "omp.cloud.card", ...(d.tone ? { tone: d.tone } : {}), head: [span(d.title, "accent strong")] }, rows, "card");
 }
 
 /**
@@ -1101,9 +1211,48 @@ function dashboardNode(d: DashboardCard, actions: CardActions): UiNode {
 // Buttons
 // ---------------------------------------------------------------------------
 
+/**
+ * The preview notice (`/cloud preview <id> <port>`): modeled on {@link dashboardNode} and omp's `/stats` notice.
+ * Keeps the forwarded URL in the transcript with actions to open beside omp in Tern, open in the system browser,
+ * copy the URL, or stop the preview.
+ */
+function previewNode(d: PreviewCard, actions: CardActions): UiNode {
+	const native = nativeRendering();
+	const asButton = !native || nativeSupports("button");
+	const buttons: CardButton[] = native
+		? [
+				{ act: { kind: "preview-open", port: d.port }, label: "Open preview", title: "Open the preview beside this pane" },
+				{ act: { kind: "preview-browser", port: d.port }, label: "Open in browser ↗", title: `Open ${d.url} in the system browser` },
+				{ act: { kind: "preview-copy", port: d.port }, label: "Copy URL", title: `Copy ${d.url}` },
+				{ act: { kind: "preview-stop", port: d.port }, label: "Stop", title: `Stop preview of port ${d.port}`, tone: "error" },
+			]
+		: [
+				{ act: { kind: "preview-open", port: d.port }, label: "Open preview ↗", title: `Open ${d.url} in the system browser` },
+				{ act: { kind: "preview-copy", port: d.port }, label: "Copy URL", title: `Copy ${d.url}` },
+				{ act: { kind: "preview-stop", port: d.port }, label: "Stop", title: `Stop preview of port ${d.port}`, tone: "error" },
+			];
+	const label = text(
+		[span(`☁ Preview port ${d.port} on `, "muted"), span(agentName(d), "strong"), span(" · ", "muted"), span(d.url, "mono")],
+		{ wrap: "word", ...(native ? { grow: 1 } : {}) },
+		"url",
+	);
+	const bar = actionBar(buttons, asButton);
+	const onAction = (act: string): void => {
+		const parsed = parseAct(act);
+		if (parsed) actions.run(d.thread, parsed);
+	};
+	if (native) return row([label, bar], { role: "omp.cloud.preview", align: "center", gap: "md", wrap: true }, "preview", { onAction });
+	return col([label, bar], { role: "omp.cloud.preview", gap: "none" }, "preview", { onAction });
+}
+
+// ---------------------------------------------------------------------------
+// Buttons
+// ---------------------------------------------------------------------------
+
 /** What a button on a card asks for. `question` is `<turn>:<questionId>` of the question card. */
 export type CardAct =
 	| { kind: "reply" | "pull" | "resume" | "show" | "stop" | "update" | "dashboard-open" | "dashboard-browser" | "dashboard-copy" }
+	| { kind: "preview-open" | "preview-browser" | "preview-copy" | "preview-stop"; port: number }
 	/** One option of a single-choice question; `option` indexes the question's options. */
 	| { kind: "answer"; question: string; option: number }
 	/** A free-text answer, or the answer to a multi-choice question. */
@@ -1119,7 +1268,7 @@ interface CardButton {
 	act: CardAct;
 	label: string;
 	title: string;
-	tone?: "accent";
+	tone?: "accent" | "error";
 }
 
 /** The act as the `act` string of a button's click: `pull`, `answer|<question>|<option>`, `answer-other|<question>`. */
@@ -1129,6 +1278,11 @@ function actString(act: CardAct): string {
 			return `answer|${act.question}|${act.option}`;
 		case "answer-other":
 			return `answer-other|${act.question}`;
+		case "preview-open":
+		case "preview-browser":
+		case "preview-copy":
+		case "preview-stop":
+			return `${act.kind}|${act.port}`;
 		default:
 			return act.kind;
 	}
@@ -1149,6 +1303,11 @@ function parseAct(act: string): CardAct | undefined {
 		case "dashboard-browser":
 		case "dashboard-copy":
 			return question === undefined ? { kind } : undefined;
+		case "preview-open":
+		case "preview-browser":
+		case "preview-copy":
+		case "preview-stop":
+			return question !== undefined && option === undefined && /^\d+$/.test(question) && Number(question) > 0 ? { kind, port: Number(question) } : undefined;
 		case "answer":
 			return question && option !== undefined && /^\d+$/.test(option) ? { kind, question, option: Number(option) } : undefined;
 		case "answer-other":
@@ -1180,20 +1339,10 @@ function cardButtons(d: ThreadCard): CardButton[] {
 	}
 }
 
-/**
- * One button. A `button` node where the terminal draws that kind: Tern, and a plain terminal, which paints it bracketed
- * and takes a mouse click on it. An older Tern that does not know `button` gets omp's fallback, a row styled by its role.
- */
-function actionButton(b: CardButton, asButton: boolean): UiNode {
-	const act = actString(b.act);
-	if (asButton) return node("button", { role: "omp.btn", text: b.label, actions: { click: act }, title: b.title, ...(b.tone ? { variant: "primary" as const, tone: b.tone } : {}) }, undefined, act);
-	return row(text(b.label, { wrap: "none" }), { role: "omp.btn", gap: "xs", align: "center", actions: { click: act }, title: b.title, ...(b.tone ? { tone: b.tone } : {}) }, act);
-}
-
 /** The row of buttons at a card's foot (omp's own `omp.actions` bars are built the same way). */
 function actionBar(buttons: readonly CardButton[], asButton: boolean): UiNode {
 	return row(
-		buttons.map(b => actionButton(b, asButton)),
+		buttons.map(b => uiButton({ id: actString(b.act), label: b.label, title: b.title, ...(b.tone ? { tone: b.tone } : {}), asButton })),
 		{ role: "omp.actions", gap: "sm", align: "center", wrap: true },
 		"actions",
 	);
@@ -1351,7 +1500,15 @@ function turnArtifacts(d: TurnCard): UiNode | undefined {
 			["Branch", [span(d.head ? `${d.branch} @ ${d.head.slice(0, 8)}` : d.branch, "mono")]],
 			["Pushed", d.pushed ? [span(d.pushRef || "yes", "success")] : d.pushError ? undefined : [span("no", "muted")]],
 			["Push error", d.pushed || !d.pushError ? undefined : [span(clip(d.pushError, 120), "error")]],
-			["Pull request", d.prUrl ? [span(prLine(d.prUrl), "mono")] : undefined],
+			[
+				"Pull request",
+				d.prUrl
+					? (() => {
+							const href = linkTarget(d.prUrl);
+							return [span(prLine(d.prUrl), href ? "link" : "mono", href ? { href } : undefined)];
+						})()
+					: undefined,
+			],
 			["Changes", [span(`+${d.insertions}`, "ins"), span(" "), span(`−${d.deletions}`, "del"), span(` · ${plural(d.filesChanged, "file")}`, "muted")]],
 		],
 		{ layout: "grid" },
@@ -1570,6 +1727,8 @@ export function cardRenderer(actions: CardActions): MessageRenderer {
 				return noticeNode(d);
 			case "dashboard":
 				return dashboardNode(d, actions);
+			case "preview":
+				return previewNode(d, actions);
 		}
 	};
 }

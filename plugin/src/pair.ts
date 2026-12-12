@@ -9,7 +9,7 @@ import { signal, type KeyEvent } from "@oh-my-pi/pi-tui";
 import { countdown } from "./connect";
 import { clip } from "./format";
 import type { DeviceAccess, OfferState, OfferStatus, PairingOffer } from "./types";
-import { col, node, span, text, type UiNode } from "./ui";
+import { actionButton, col, compact, kv, node, row, span, text, type UiNode } from "./ui";
 
 export interface PairApi {
 	pairingOffer(id: string): Promise<OfferState>;
@@ -55,6 +55,7 @@ export class PairComponent {
 	#offer: OfferState;
 	#error = "";
 	#busy = false;
+	#copied = false;
 	#finished = false;
 	#timer: Timer | undefined;
 	#closeTimer: Timer | undefined;
@@ -69,13 +70,16 @@ export class PairComponent {
 		this.#offer = { id: deps.offer.id, status: "open", expiresAt: deps.offer.expiresAt, request: null, device: null };
 		this.view = node(
 			"overlay",
-			{ role: "omp.cloud.pair", size: "md", anchor: "center", head: "☁ pair a device" },
+			{ role: "omp.cloud.pair", size: "md", anchor: "center", modal: true, head: "☁ pair a device" },
 			() => {
 				this.#revision();
 				return this.#pair();
 			},
 			undefined,
-			{ onKey: key => this.#onKey(key) },
+			{
+				onKey: key => this.#onKey(key),
+				onAction: act => this.#onAction(act),
+			},
 		);
 	}
 
@@ -164,6 +168,22 @@ export class PairComponent {
 		return true;
 	}
 
+	#onAction(act: string): void {
+		if (act === "close") {
+			this.#finish(this.#offer.status === "paired" ? { kind: "paired", name: this.#offer.device?.name ?? "" } : { kind: "closed", status: this.#offer.status });
+			return;
+		}
+		if (act === "copy") {
+			this.#copied = true;
+			void this.#d.copy(this.#d.offer.code).catch(() => {});
+			this.#revision.update(n => n + 1);
+			return;
+		}
+		if (act === "full" || act === "threads" || act === "decline") {
+			void this.#decide(act);
+		}
+	}
+
 	/** The status sentence, and the keys that act now. */
 	#state(): { status: string; keys: string; tone: "muted" | "warning" | "success" | "error" } {
 		const o = this.#offer;
@@ -186,16 +206,77 @@ export class PairComponent {
 	}
 
 	#pair(): UiNode {
+		const o = this.#offer;
 		const st = this.#state();
-		const rows = [text([span(st.status, st.tone)], { wrap: "word" }), text([span([st.keys, this.#remaining()].filter(Boolean).join(" · "), "dim")], { wrap: "word" })];
-		if (this.#error) rows.push(text([span(`! ${clip(this.#error, 200)}`, "error")], { wrap: "word" }));
-		if (!TERMINAL.includes(this.#offer.status)) {
+		const remaining = this.#remaining();
+		const terminal = TERMINAL.includes(o.status);
+		const pending = o.status === "pending" && o.request !== null;
+		const rows: UiNode[] = [];
+		if (o.status === "open") {
 			rows.push(
-				text([span(this.#d.offer.code, "accent mono strong")], { wrap: "char" }),
-				text([span(COPY_TEXT, "muted")], { wrap: "word" }),
-				text([span(NEXT_TEXT, "muted")], { wrap: "word" }),
+				row(
+					compact([
+						node("spinner", { style: "orbit", label: st.status, tone: "muted" }, undefined, "waiting"),
+						remaining ? node("badge", { text: remaining, tone: "neutral" }, undefined, "expires") : undefined,
+					]),
+					{ gap: "sm", align: "center", wrap: true },
+					"head",
+				),
+			);
+		} else {
+			rows.push(
+				row(
+					compact([
+						text([span(st.status, st.tone)], { wrap: "word", grow: 1 }, "status"),
+						remaining ? node("badge", { text: remaining, tone: pending ? "warning" : "neutral" }, undefined, "expires") : undefined,
+					]),
+					{ gap: "sm", align: "center", wrap: true },
+					"head",
+				),
 			);
 		}
+		if (pending && o.request) {
+			const req = kv(
+				[
+					["Device", [span(clip(o.request.name, 64), "strong")]],
+					["Platform", clip(o.request.platform, 32)],
+					["Address", [span(clip(o.request.address, 64), "mono")]],
+				],
+				{ layout: "grid" },
+				"request",
+			);
+			if (req) rows.push(req);
+		}
+		rows.push(text([span([st.keys, remaining].filter(Boolean).join(" · "), "dim")], { wrap: "word" }, "hints"));
+		if (this.#error) rows.push(text([span(`! ${clip(this.#error, 200)}`, "error")], { wrap: "word" }, "error"));
+		if (!terminal) {
+			rows.push(
+				row(
+					[
+						text([span(this.#d.offer.code, "accent mono strong")], { wrap: "char", grow: 1 }, "value"),
+						node("icon", { name: "copy", aria: "Copy pairing code" }, undefined, "icon"),
+					],
+					{ role: "omp.login.code", gap: "sm", align: "center", actions: { click: "copy" }, href: this.#d.offer.code, title: "Copy pairing code" },
+					"code",
+				),
+				text([span(this.#copied ? "code copied to your clipboard" : COPY_TEXT, this.#copied ? "success" : "muted")], { wrap: "word" }, "copyNote"),
+				text([span(NEXT_TEXT, "muted")], { wrap: "word" }, "next"),
+			);
+		}
+		const buttons = pending
+			? [
+					actionButton({ id: "full", label: "Approve (full)", keys: ["y"], tone: "accent", title: "Approve with full access  y", disabled: this.#busy, busy: this.#busy }),
+					actionButton({ id: "threads", label: "Approve (threads)", keys: ["t"], title: "Approve with threads-only access  t", disabled: this.#busy }),
+					actionButton({ id: "decline", label: "Decline", keys: ["n"], tone: "error", title: "Decline device  n", disabled: this.#busy }),
+					node("spacer", { grow: 1 }, undefined, "spacer"),
+					actionButton({ id: "close", label: "Cancel", keys: ["escape"], title: "Cancel  esc" }),
+				]
+			: [
+					...(!terminal ? [actionButton({ id: "copy", label: this.#copied ? "Copied" : "Copy code", icon: "copy", title: "Copy pairing code to clipboard" })] : []),
+					node("spacer", { grow: 1 }, undefined, "spacer"),
+					actionButton({ id: "close", label: terminal ? "Close" : "Cancel", keys: ["escape"], title: terminal ? "Close  esc" : "Cancel  esc" }),
+				];
+		rows.push(row(buttons, { role: "omp.actions", gap: "sm", align: "center", wrap: true }, "actions"));
 		return col(rows, { gap: "sm" });
 	}
 }

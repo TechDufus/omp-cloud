@@ -2010,4 +2010,59 @@ describe("views of a result", () => {
 		expect(registered?.renderCall).toBeFunction();
 		expect(registered?.renderResult).toBeFunction();
 	});
+
+	test("agent rows and repository sections inside tool results stop onToggle locally instead of collapsing the enclosing tool card", async () => {
+		const r = rig();
+		twoThreads(r);
+		r.w.page = () => ({
+			threads: [summary({ id: ID, title: "Add Greet", repo: { name: "app", remoteURL: "https://github.com/acme/app.git", baseRef: "main", localBranch: "main" } })],
+			next: null,
+			total: 1,
+		});
+		const listed = renderResult(await call(r, { op: "list" }), FINAL);
+		expect(listed).toBeDefined();
+		const sections = listed?.children().filter(c => c.kind === "section") ?? [];
+		expect(sections.length).toBeGreaterThan(0);
+		for (const section of sections) {
+			expect(section.handlers.onToggle).toBeFunction();
+			for (const agent of section.children().filter(c => c.kind === "agent")) {
+				expect(agent.handlers.onToggle).toBeFunction();
+			}
+		}
+
+		const status = renderResult(await call(r, { op: "status", thread: ID }), FINAL);
+		const agents = status?.children().filter(c => c.kind === "agent") ?? [];
+		expect(agents.length).toBeGreaterThan(0);
+		for (const agent of agents) expect(agent.handlers.onToggle).toBeFunction();
+	});
+
+	test("use, connect and preview ops draw structured kv views with clickable preview URL", () => {
+		const used = viewOf({
+			content: [{ type: "text", text: "cloud use: ok personal" }],
+			details: { op: "use", cloud: "personal", url: "http://127.0.0.1:8080" },
+		});
+		expect(headText(used)).toBe("Cloud use personal");
+		expect(viewNodes(used).some(n => n.k === "kv")).toBe(true);
+
+		const connected = viewOf({
+			content: [{ type: "text", text: "cloud connect: ok cloud.lan" }],
+			details: { op: "connect", server: "cloud.lan", device: "laptop", using: true },
+		});
+		expect(headText(connected)).toBe("Cloud connect paired with cloud.lan");
+		expect(viewNodes(connected).some(n => n.k === "kv")).toBe(true);
+
+		const previewed = viewOf({
+			content: [{ type: "text", text: "cloud preview: ok" }],
+			details: { op: "preview", thread: ID, port: 3000, url: "http://localhost:41234/" },
+		});
+		expect(headText(previewed)).toBe(`Cloud preview ${ID} :3000`);
+		expect(JSON.stringify(previewed)).toContain('"href":"http://localhost:41234/"');
+
+		const stopped = viewOf({
+			content: [{ type: "text", text: "cloud preview: ok stopped 2" }],
+			details: { op: "preview", stopped: 2 },
+		});
+		expect(headText(stopped)).toBe("Cloud preview stop");
+		expect(JSON.stringify(stopped)).toContain("stopped 2 previews");
+	});
 });

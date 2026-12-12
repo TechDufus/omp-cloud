@@ -22,7 +22,7 @@ import type { Inbox } from "./inbox";
 import { loginHint } from "./login";
 import { repoLabel } from "./repo-key";
 import type { ThreadDetail, ThreadEvent, ThreadSummary, Whoami } from "./types";
-import { canvas, col, item, kbd, list, md, node, row, span, text, type UiNode } from "./ui";
+import { actionButton, canvas, col, item, kbd, list, md, node, row, span, text, type UiNode } from "./ui";
 
 export type HubAction = "send" | "answer" | "open" | "stop" | "pull" | "resume" | "delete" | "update";
 
@@ -124,7 +124,7 @@ function threadItem(t: ThreadSummary, unread: number, now: number): UiNode {
 
 /** One key of the hub as a button: clicking it runs what the key runs. */
 function button(act: string, label: string, key: string, tone?: "accent" | "error"): UiNode {
-	return row([text(label, { wrap: "none" }), kbd(key)], { role: "omp.btn", gap: "xs", align: "center", actions: { click: act }, title: `${label}  ${key}`, ...(tone ? { tone } : {}) }, act);
+	return actionButton({ id: act, label, keys: [key], title: `${label}  ${key}`, ...(tone ? { tone } : {}) });
 }
 
 /** The hub overlay: `view` is what `ctx.ui.custom` shows. `start` begins polling; `dispose` stops it (closing the hub does). */
@@ -152,7 +152,7 @@ export class HubComponent {
 		this.#d = deps;
 		this.view = node(
 			"overlay",
-			{ role: "omp.overlay.cloud", size: "lg", anchor: "center", head: "☁ omp-cloud" },
+			{ role: "omp.overlay.cloud", size: "lg", anchor: "center", modal: true, head: "☁ omp-cloud" },
 			() => {
 				this.#revision();
 				return this.#hub();
@@ -387,18 +387,16 @@ export class HubComponent {
 		if (t) middle.push(this.#detailOf(t, now));
 		if (this.#events.length > 0) {
 			middle.push(
-				col(
-					[
-						text([span("Live", "muted")], { wrap: "none" }),
-						...eventLines(this.#events)
-							.slice(-6)
-							.map(e => {
-								const label = lineLabel(e);
-								const spans = [...(label === undefined ? [] : [span(`${label} `, "dim strong")]), span(clip(e.text, 140), "dim")];
-								return text(spans, { wrap: "none", truncate: "end" }, String(e.seq));
-							}),
-					],
-					{ role: "omp.cloud.events", gap: "xs" },
+				node(
+					"section",
+					{ head: [span("Live", "muted")], role: "omp.cloud.events" },
+					eventLines(this.#events)
+						.slice(-6)
+						.map(e => {
+							const label = lineLabel(e);
+							const spans = [...(label === undefined ? [] : [span(`${label} `, "dim strong")]), span(clip(e.text, 140), "dim")];
+							return text(spans, { wrap: "none", truncate: "end" }, String(e.seq));
+						}),
 					"events",
 				),
 			);
@@ -466,6 +464,6 @@ export class HubComponent {
 			node("spacer", { grow: 1 }, undefined, "spacer"),
 			button("close", "Close", "escape"),
 		];
-		return row(buttons, { role: "omp.actions", gap: "sm", align: "center" }, "actions");
+		return row(buttons, { role: "omp.actions", gap: "sm", align: "center", wrap: true }, "actions");
 	}
 }

@@ -290,7 +290,23 @@ export class CloudJobs {
 		const native = !live.quiet && turn.state !== "cancelled";
 		if (!waited && !native) this.#acknowledge(live);
 		this.#line(live, `· ${head}\n`);
-		this.#end(live, turn.state === "done" ? "completed" : turn.state === "failed" ? "failed" : "aborted");
+		const finalStatus = turn.state === "done" ? "completed" : turn.state === "failed" ? "failed" : "aborted";
+		const replyLines = (turn.state === "failed" ? turn.error || turn.reply : turn.reply)
+			.split("\n")
+			.map(l => l.trim())
+			.filter(l => l !== "")
+			.slice(-5)
+			.reverse();
+		const settledProgress: AgentProgress = {
+			...this.#progress(live, detail, endStage(turn, detail), detail.metrics),
+			status: finalStatus,
+			currentTool: undefined,
+			currentToolStartMs: undefined,
+			recentOutput: replyLines.length > 0 ? replyLines : live.progress.recentOutput(),
+		};
+		LIVE_AGENTS.setProgress(live.thread, settledProgress);
+		this.#emit(TASK_SUBAGENT_PROGRESS_CHANNEL, { index: 0, agent: SUBAGENT_ROLE, agentSource: "user", task: live.task, assignment: live.task, progress: settledProgress, detached: true });
+		this.#end(live, finalStatus);
 		this.#publish(live, cloudJobLiveWidget({ ...detail, activity: null, turns: detail.turns.map(t => (t.id === turn.id ? turn : t)) }, this.#now(), endStage(turn, detail), live.id));
 		const relayed = live.quiet && (this.#opts.relayed?.(detail.id, turn.id) ?? false);
 		if (live.adopted || relayed) {
@@ -553,7 +569,7 @@ export class CloudJobs {
 			assignment: live.task,
 			description: taskDescription(live),
 			...live.progress.calls(),
-			recentOutput: [],
+			recentOutput: live.progress.recentOutput(),
 			toolCount: m?.tools ?? 0,
 			requests: m?.requests ?? 0,
 			tokens: m ? m.usage.inputTokens + m.usage.outputTokens + m.usage.cacheWriteTokens : 0,

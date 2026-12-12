@@ -35,7 +35,7 @@ import { AGENT_IDS } from "./cards";
 import { cloudJobId } from "./cloud-job";
 import { CloudError, cloudErrorText } from "./errors";
 import { IRC_OUT_KIND } from "./events";
-import { clip, spanBetween } from "./format";
+import { clip, spanBetween, threadHeading } from "./format";
 import { threadBranch } from "./pull";
 import { isRecord } from "./guards";
 import { readArchiveJournal } from "./session-sync";
@@ -68,7 +68,7 @@ export type AgentsClient = Pick<CloudClient, "irc" | "sendMessage" | "stop" | "r
 
 /** What of omp's agent registry the agents use; `AgentRegistry` satisfies it. */
 export interface AgentRegistryLike {
-	register(input: { id: string; displayName: string; kind: string; parentId?: string; session: object | null; sessionFile?: string | null; status?: string }): unknown;
+	register(input: { id: string; displayName: string; kind: string; parentId?: string; session: object | null; sessionFile?: string | null; status?: string; activity?: string }): unknown;
 	get(id: string): { id: string; parentId?: string; status: string; session: unknown } | undefined;
 	unregister(id: string, expected?: unknown): boolean;
 	setStatus(id: string, status: "running" | "idle"): boolean;
@@ -303,6 +303,9 @@ export const SHIM_MEMBERS: readonly ShimMember[] = [
 	{ path: "tokenRate.rate", kind: "call", consumer: "modes/interactive/status-line.ts composerRate" },
 	{ path: "requests", kind: "get", consumer: "modes/controllers/event-controller.ts watchRequests, restorePendingReply, message_end; input-controller.ts handleRetry, restartRequest (omp ≥ 19.4)" },
 	{ path: "requests.subscribe", kind: "call", consumer: "modes/controllers/event-controller.ts watchRequests (the focus controller's attach, omp ≥ 19.4)", args: () => [() => {}] },
+	{ path: "getPendingColdCompaction", kind: "call", consumer: "modes/interactive-mode.ts syncComposerState (omp ≥ 19.5)" },
+	{ path: "cancelPendingColdCompaction", kind: "call", consumer: "modes/controllers/input-controller.ts handleEscape (omp ≥ 19.5)" },
+	{ path: "rawSseDebugBuffer", kind: "get", consumer: "modes/interactive-mode.ts debug viewer (omp ≥ 19.5)" },
 	{ path: "getToolByName", kind: "call", consumer: "modes/controllers/event-controller.ts; modes/utils/ui-helpers.ts", args: () => ["read"] },
 	{ path: "hasBuiltInTool", kind: "call", consumer: "modes/interactive/transcript.tsx; modes/controllers/event-controller.ts", args: () => ["read"] },
 	{ path: "getTodoPhases", kind: "call", consumer: "modes/controllers/event-controller.ts; modes/interactive-mode.ts reloadTodos" },
@@ -518,12 +521,17 @@ export class CloudSession {
 		return undefined;
 	}
 
-	get model(): { id: string; provider: string; contextWindow: number } | undefined {
+	get model(): { id: string; provider: string; contextWindow: number; thinking: boolean } | undefined {
 		const d = this.#host.detail();
 		if (d.model === "") return undefined;
 		const contextWindow = this.#host.metrics()?.context?.window ?? 0;
 		const [provider = "", ...rest] = d.model.split("/");
-		return { id: rest.length > 0 ? rest.join("/") : provider, provider: rest.length > 0 ? provider : "", contextWindow };
+		return {
+			id: rest.length > 0 ? rest.join("/") : provider,
+			provider: rest.length > 0 ? provider : "",
+			contextWindow,
+			thinking: d.thinking !== "" && d.thinking !== "off",
+		};
 	}
 
 	get baseSystemPrompt(): undefined {
@@ -607,6 +615,20 @@ export class CloudSession {
 
 	/** omp's provider-request monitor: a cloud agent sends no request from here, so none is ever `live` or `last` and none is announced. */
 	readonly requests = { subscribe: (_listener: unknown): (() => void) => () => {} };
+
+	/** omp 19.5 cold-compaction state: a cloud agent compacts inside its VM, never locally. */
+	getPendingColdCompaction(): undefined {
+		return undefined;
+	}
+
+	cancelPendingColdCompaction(): boolean {
+		return false;
+	}
+
+	/** omp 19.5 raw SSE debug buffer: a cloud agent holds no local provider stream. */
+	get rawSseDebugBuffer(): undefined {
+		return undefined;
+	}
 
 	getToolByName(_name: string): undefined {
 		return undefined;
@@ -854,7 +876,13 @@ export class CloudAgents {
 		a.shim.setActive(running);
 		const registry = this.#registry();
 		registry?.setStatus(a.id, running ? "running" : "idle");
-		if (live && detail.activity) registry?.setActivity?.(a.id, detail.activity.text);
+		if (live && detail.activity) {
+			registry?.setActivity?.(a.id, detail.activity.text);
+		} else if (!live) {
+			const latest = [...detail.turns].reverse().find(isFinished);
+			const gist = latest?.title || threadHeading(detail, 120);
+			if (gist !== "") registry?.setActivity?.(a.id, gist);
+		}
 		const finished = detail.turns.filter(isFinished).length;
 		if (first && finished > 0) void this.#hydrate(a);
 	}
@@ -1041,7 +1069,17 @@ export class CloudAgents {
 		const ref = registry?.get(a.id);
 		if (registry && ref?.session !== a.shim) {
 			if (ref) a.id = this.#claim(a.detail);
-			registry.register({ id: a.id, displayName: a.id, kind: "sub", parentId: a.parentId, session: a.shim, sessionFile: null, status: a.shim.isStreaming ? "running" : "idle" });
+			const gist = a.detail.activity?.text || threadHeading(a.detail, 120);
+			registry.register({
+				id: a.id,
+				displayName: a.id,
+				kind: "sub",
+				parentId: a.parentId,
+				session: a.shim,
+				sessionFile: null,
+				status: a.shim.isStreaming ? "running" : "idle",
+				...(gist !== "" ? { activity: gist } : {}),
+			});
 		}
 		// Cards name the thread by the agent id the registry shows (a `-2` suffix included).
 		AGENT_IDS.set(a.thread, a.id);

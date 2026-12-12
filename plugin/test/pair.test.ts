@@ -251,7 +251,9 @@ describe("the pair overlay", () => {
 		await until(() => r.copies.length > 0);
 		const root = tree(r.pair.view);
 		expect(root.k).toBe("overlay");
-		expect(root.p).toMatchObject({ role: "omp.cloud.pair", head: "☁ pair a device" });
+		expect(root.p).toMatchObject({ role: "omp.cloud.pair", modal: true, head: "☁ pair a device" });
+		expect(walk(root).some(n => n.k === "spinner")).toBe(true);
+		expect(walk(root).some(n => n.k === "button" && n.p?.role === "omp.btn")).toBe(true);
 		const json = JSON.stringify(root);
 		expect(json).toContain(CODE);
 		expect(json).toContain("waiting for a device");
@@ -259,6 +261,23 @@ describe("the pair overlay", () => {
 		expect(json).toContain("on the other machine: /cloud connect, then paste it");
 		expect(json).not.toMatch(/[▀▄█]/);
 		expect(walk(root).filter(n => n.k === "code")).toEqual([]);
+	});
+
+	test("clicking Copy code, Approve, Decline and Close buttons triggers the corresponding actions", async () => {
+		const r = rig();
+		await until(() => r.copies.length > 0);
+		r.pair.view.handlers.onAction?.("copy", { type: "action", key: "", act: "copy", mods: [] });
+		expect(r.copies).toHaveLength(2);
+
+		r.set("pending", { request: REQUEST });
+		await until(() => text(r).includes("wants to pair"));
+		expect(walk(tree(r.pair.view)).some(n => n.k === "kv")).toBe(true);
+		r.pair.view.handlers.onAction?.("threads", { type: "action", key: "", act: "threads", mods: [] });
+		await until(() => r.calls.length > 0);
+		expect(r.calls).toEqual([`approve ${OFFER.id} threads`]);
+
+		r.pair.view.handlers.onAction?.("close", { type: "action", key: "", act: "close", mods: [] });
+		expect(r.outcomes).toHaveLength(1);
 	});
 
 	test("the code run wraps by character and is monospace", () => {

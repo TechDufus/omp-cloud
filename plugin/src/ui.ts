@@ -8,8 +8,8 @@
  * nearest node with a handler for it.
  */
 
-import { jsx, type JSXNode, type UiHandlers, UiNode } from "@oh-my-pi/pi-tui";
-import type { TspKind, TspPropNode, TspProps, TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import { jsx, type JSXNode, nativeRendering, nativeSupports, type UiHandlers, UiNode } from "@oh-my-pi/pi-tui";
+import type { TspButtonProps, TspKind, TspPropNode, TspProps, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 
 export type { JSXNode, TspSpan, TspText, UiHandlers, UiNode };
 
@@ -104,6 +104,78 @@ export function elapsed(age: number, stopped?: boolean, key?: string): UiNode {
 export function kbd(key: string, nodeKey?: string): UiNode {
 	const keys = key === "+" ? ["+"] : key.endsWith("++") ? [...key.slice(0, -2).split("+"), "+"] : key.split("+");
 	return node("kbd", { keys: keys.filter(part => part.length > 0) }, undefined, nodeKey);
+}
+
+/** Options for {@link actionButton}, matching omp's `ActionButton`. */
+export interface ActionButtonOptions {
+	/** Action id emitted in `onAction` when clicked (or `"open"`/`"copy"` for terminal-handled actions). */
+	id: string;
+	label: string;
+	/** Sibling key; defaults to `id`. */
+	nodeKey?: string;
+	/** Tooltip; defaults to `label`. */
+	title?: string;
+	tone?: TspTone;
+	variant?: TspButtonProps["variant"];
+	/** Shortcut keycaps (e.g. `["escape"]`, `["r"]`). */
+	keys?: readonly string[];
+	icon?: string;
+	href?: string;
+	disabled?: boolean | string;
+	busy?: boolean;
+	/** Override button-kind selection; defaults to `!nativeRendering() || nativeSupports("button")`. */
+	asButton?: boolean;
+}
+
+/**
+ * Clickable button matching omp's `ActionButton` (`role: "omp.btn"`): a `button` node in Tern (when supported) and
+ * plain terminals, falling back to a styled `row` on older Tern builds that do not know `button`.
+ */
+export function actionButton(o: ActionButtonOptions): UiNode {
+	const key = o.nodeKey ?? o.id;
+	const disabled = o.disabled !== undefined && o.disabled !== false;
+	const tone: TspTone | undefined = disabled ? "muted" : o.tone;
+	const variant = o.variant ?? (tone === "accent" ? "primary" : tone === "error" ? "danger" : undefined);
+	const keycap = o.keys && o.keys.length > 0 ? o.keys : undefined;
+	const useButton = o.asButton ?? (!nativeRendering() || nativeSupports("button"));
+	if (useButton) {
+		return node(
+			"button",
+			{
+				role: "omp.btn",
+				text: o.label,
+				actions: disabled ? undefined : { click: o.id },
+				title: o.title ?? o.label,
+				...(keycap ? { keys: keycap } : {}),
+				...(o.icon ? { icon: o.icon } : {}),
+				...(variant ? { variant } : {}),
+				...(tone ? { tone } : {}),
+				...(disabled ? { disabled: o.disabled } : {}),
+				...(o.busy ? { busy: true } : {}),
+				...(o.href ? { href: o.href } : {}),
+			},
+			undefined,
+			key,
+		);
+	}
+	return row(
+		compact([
+			o.busy ? node("spinner", { style: "dots" }) : undefined,
+			text(o.label, { wrap: "none" }),
+			o.icon ? node("icon", { name: o.icon }) : undefined,
+			keycap ? node("kbd", { keys: keycap }) : undefined,
+		]),
+		{
+			role: "omp.btn",
+			gap: "xs",
+			align: "center",
+			actions: disabled ? undefined : { click: o.id },
+			title: o.title ?? o.label,
+			...(tone ? { tone } : {}),
+			...(o.href ? { href: o.href } : {}),
+		},
+		key,
+	);
 }
 
 /** Drawing TSP cannot express, as rows at a width (a `rows` node in Tern). No row may exceed `width`. */

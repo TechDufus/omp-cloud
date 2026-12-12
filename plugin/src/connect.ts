@@ -9,7 +9,8 @@ import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { hostname } from "node:os";
 import { CloudClient } from "./api";
-import { noticeCard, type NoticeCard } from "./cards";
+import { noticeCard, type NoticeCard, type NoticeFact } from "./cards";
+import { col, node, span, text } from "./ui";
 import { readConnectionFile, writeConnectionFile, type PairedConnection, type ServerPin } from "./connection";
 import { CloudError } from "./errors";
 import {
@@ -66,6 +67,27 @@ export interface ConnectDeps {
 	signal?: AbortSignal;
 	/** Where `OMP_CLOUD_SSH` is read from; the process environment by default. */
 	env?: Readonly<Record<string, string | undefined>>;
+	/** Interactive TUI: draw the progress widget as a TSP spinner row instead of plain lines. */
+	tui?: boolean;
+}
+
+/** Updates the connect progress widget above the editor: a native spinner row in TUI, plain lines elsewhere. */
+function setProgress(deps: Pick<ConnectDeps, "ui" | "tui">, headline: string, detail?: string): void {
+	if (!deps.tui) {
+		deps.ui.setWidget(WIDGET_KEY, detail === undefined ? [`☁ ${headline}`] : [`☁ ${headline}`, `  ${detail}`]);
+		return;
+	}
+	deps.ui.setWidget(WIDGET_KEY, () =>
+		col(
+			detail === undefined
+				? [node("spinner", { style: "dots", label: `☁ ${headline}`, tone: "accent" }, undefined, "spin")]
+				: [
+						node("spinner", { style: "dots", label: `☁ ${headline}`, tone: "accent" }, undefined, "spin"),
+						text([span(detail, "muted")], { wrap: "word" }, "detail"),
+					],
+			{ gap: "none" },
+		),
+	);
 }
 
 async function resolveHost(host: string): Promise<string[]> {
@@ -251,7 +273,7 @@ async function verifyServer(addresses: ServerAddress[], s: Session, expected: Ex
 async function pairWithCode(code: PairingCode, s: Session): Promise<Paired> {
 	const { ui } = s.deps;
 	const sleep = s.deps.sleep ?? ((ms: number) => Bun.sleep(ms));
-	ui.setWidget(WIDGET_KEY, ["☁ pairing with a code · checking the server's certificate…"]);
+	setProgress(s.deps, "pairing with a code · checking the server's certificate…");
 	const server = await verifyServer(code.addresses, s, { fingerprint: code.fingerprint, source: "the code names", names: "text", notes: [], after: "" });
 	const anonymous = new CloudClient(`https://${server.firstIp}`, "", pinnedFetch(server.wire));
 	const redeemed = await anonymous.redeemPairing({ offer: code.offer, secret: code.secret, name: s.name, platform: process.platform });
@@ -262,7 +284,7 @@ async function pairWithCode(code: PairingCode, s: Session): Promise<Paired> {
 		for (let failures = 0; claimed === undefined; ) {
 			const left = expiresAt - s.now();
 			if (left <= 0) throw new UserError("☁ the pairing request expired before it was approved; run /cloud pair again on the server machine");
-			ui.setWidget(WIDGET_KEY, [`☁ waiting for approval on the server machine · expires in ${countdown(left)}`, `  this device: ${s.name} · server ${server.pin.fingerprint}`]);
+			setProgress(s.deps, `waiting for approval on the server machine · expires in ${countdown(left)}`, `this device: ${s.name} · server ${server.pin.fingerprint}`);
 			let claim: Claim | undefined;
 			try {
 				claim = await anonymous.claimPairing({ request: redeemed.request, requestSecret: redeemed.requestSecret });
@@ -287,15 +309,15 @@ async function pairWithCode(code: PairingCode, s: Session): Promise<Paired> {
  */
 async function pairWithSsh(target: SshTarget, s: Session): Promise<Paired> {
 	const ssh = { target, name: s.name, platform: process.platform, run: s.deps.ssh ?? spawnSsh, signal: s.deps.signal, env: s.deps.env };
-	const via = `☁ pairing over ssh with ${target.destination}`;
-	s.deps.ui.setWidget(WIDGET_KEY, [`${via} · asking the server for a device…`]);
+	const via = `pairing over ssh with ${target.destination}`;
+	setProgress(s.deps, `${via} · asking the server for a device…`);
 	const pairing = await pairOverSsh(ssh);
 	const unused = `; the device ${pairing.device.name} was created on the server and is not used: /cloud devices revoke ${pairing.device.name} on the server machine removes it`;
 	const named = await sshHostName(ssh);
 	const { addresses, problem } = pairingAddresses(named.host, pairing);
 	const notes = [named.problem, problem].filter((p): p is string => p !== undefined);
 	if (addresses.length === 0) throw new UserError(`☁ cannot pair: ${notes.join("; ")}; the server listed no usable address${unused}`);
-	s.deps.ui.setWidget(WIDGET_KEY, [`${via} · checking the server's certificate…`]);
+	setProgress(s.deps, `${via} · checking the server's certificate…`);
 	const server = await verifyServer(addresses, s, { fingerprint: pairing.fingerprint, source: "the one ssh delivered", names: "resolved", notes, after: unused });
 	return { device: pairing.device, token: pairing.token, ...server };
 }
@@ -335,15 +357,30 @@ export async function runConnect(input: ConnectInput, deps: ConnectDeps): Promis
 		await writeConnectionFile(deps.connectionFile, connection);
 
 		const lines = [`server ${pin.fingerprint} at ${pin.addresses[0] ?? ""}`, `this device: ${device.name} (${device.id.slice(0, 8)})`];
-		ui.setWidget(WIDGET_KEY, [`☁ paired as ${device.name} · checking the service with this device's token…`]);
+		const facts: NoticeFact[] = [
+			{ k: "Server", v: `${pin.fingerprint} at ${pin.addresses[0] ?? ""}`, mono: true },
+			{ k: "Device", v: `${device.name} (${device.id.slice(0, 8)})` },
+		];
+		const notes: NonNullable<NoticeCard["notes"]> = [];
+		setProgress(deps, `paired as ${device.name} · checking the service with this device's token…`);
 		try {
 			const who = await new CloudClient(`https://${firstIp}`, connection.token, pinnedFetch(wire), SINGLE_ATTEMPT).whoami();
-			if (who.device?.id !== device.id) lines.push("warning: the service does not name this device in whoami");
-			if (who.device) lines.push(who.device.access === "full" ? "access: full access" : "access: threads only — a connection with full access can change that");
+			if (who.device?.id !== device.id) {
+				lines.push("warning: the service does not name this device in whoami");
+				notes.push({ text: "warning: the service does not name this device in whoami", tone: "warning" });
+			}
+			if (who.device) {
+				const full = who.device.access === "full";
+				const access = full ? "full access" : "threads only — a connection with full access can change that";
+				lines.push(`access: ${access}`);
+				facts.push({ k: "Access", v: access, tone: full ? "accent" : "warning" });
+			}
 		} catch (e) {
-			lines.push(`warning: connected, but the first request failed: ${errorText(e)}`);
+			const warn = `warning: connected, but the first request failed: ${errorText(e)}`;
+			lines.push(warn);
+			notes.push({ text: warn, tone: "warning" });
 		}
-		return noticeCard("", "Connected to omp-cloud", lines);
+		return noticeCard("", "Connected to omp-cloud", lines, "", { facts, notes, tone: notes.length > 0 ? "warning" : "success" });
 	} finally {
 		ui.setWidget(WIDGET_KEY, undefined);
 	}

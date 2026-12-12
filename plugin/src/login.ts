@@ -5,11 +5,13 @@
  */
 
 import type { CloudClient } from "./api";
+import { noticeCard, type NoticeCard, type NoticeTable } from "./cards";
 import type { PairedConnection } from "./connection";
 import { CloudError } from "./errors";
 import { parseServerAddress } from "./pairing";
 import { usedAddress } from "./transport";
 import { UserError, type HostUi, type Login, type LoginList } from "./types";
+import { span } from "./ui";
 
 export type LoginApi = Pick<CloudClient, "startLogin" | "login" | "loginInput" | "cancelLogin">;
 
@@ -68,6 +70,41 @@ export function loginListLines(list: LoginList): string[] {
 	if (list.brokerError) lines.push(`  ! ${list.brokerError}`);
 	lines.push("  /cloud login <provider> logs the cloud in (again)");
 	return lines;
+}
+
+/** `/cloud login` with no provider as a persistent structured card (table of providers + broker status). */
+export function loginListCard(list: LoginList): NoticeCard {
+	const lines = loginListLines(list);
+	const rows: NoticeTable["rows"] = list.logins.map((e, i) => ({
+		id: `${e.provider}-${i}`,
+		cells: {
+			provider: [span(e.provider, e.disabled ? "muted" : "strong")],
+			account: e.disabled ? [span(`disabled: ${e.note}`, "warning")] : e.account || [span("—", "dim")],
+			loggedIn: e.loggedInAt ? [span(e.loggedInAt.slice(0, 10), "mono muted")] : [span("—", "dim")],
+			renewBy: e.renewBy ? [span(e.renewBy.slice(0, 10), "mono muted")] : [span("—", "dim")],
+		},
+	}));
+	const notes: NonNullable<NoticeCard["notes"]> = [];
+	if (rows.length === 0) notes.push({ text: "No provider logins configured yet.", tone: "muted" });
+	if (list.brokerError) notes.push({ text: `! ${list.brokerError}`, tone: "error" });
+	notes.push({ text: "/cloud login <provider> logs the cloud in (again)", tone: "muted" });
+	const table: NoticeTable | undefined =
+		rows.length === 0
+			? undefined
+			: {
+					cols: [
+						{ id: "provider", head: "Provider", priority: 5 },
+						{ id: "account", head: "Account", grow: 1, priority: 4 },
+						{ id: "loggedIn", head: "Logged in", priority: 2 },
+						{ id: "renewBy", head: "Renew by", align: "end", priority: 3 },
+					],
+					rows,
+				};
+	return noticeCard("", "Cloud provider logins", lines.slice(1), "", {
+		...(table ? { table } : {}),
+		notes,
+		...(list.brokerError ? { tone: "warning" as const } : {}),
+	});
 }
 
 /**

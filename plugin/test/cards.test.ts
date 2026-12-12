@@ -27,6 +27,7 @@ import {
 	nativeInventory,
 	noticeCard,
 	patternProviders,
+	previewCard,
 	QUESTIONS,
 	questionCard,
 	threadLabel,
@@ -1955,19 +1956,70 @@ describe("the login card", () => {
 		expect(JSON.stringify(tree(asked))).not.toContain("href");
 	});
 
-	test("Tern: the link opens the page on click, a copy row carries the whole URL, and the code and instructions are there", () => {
+	test("Tern: renders a pending accent card with clickable copyable code, openable link, and full URL copy row", () => {
 		setNativeRenderingForTest(true);
 		const root = tree(renderCard(login({ userCode: "ABCD-1234", instructions: "Enter the code" })));
-		expect(root.k).toBe("col");
-		expect(root.p?.role).toBe("omp.cloud.login");
-		const texts = kids(root).filter(n => n.k === "text");
-		const open = texts.find(n => n.p?.href === URL_LONG && isRecord(n.p.actions) && n.p.actions.click === "open");
+		expect(root.k).toBe("card");
+		expect(root.p).toMatchObject({ role: "omp.cloud.login", tone: "accent", status: "pending" });
+		const nodes = walk(root);
+		const codeRow = nodes.find(n => n.p?.role === "omp.login.code");
+		expect(codeRow?.p?.href).toBe("ABCD-1234");
+		expect(isRecord(codeRow?.p?.actions) && codeRow.p.actions.click).toBe("copy");
+		const open = nodes.find(n => n.k === "text" && n.p?.href === URL_LONG && isRecord(n.p.actions) && n.p.actions.click === "open");
 		expect(open?.p?.title).toBe("Open the sign-in page");
-		const copy = texts.find(n => isRecord(n.p?.actions) && n.p.actions.click === "copy");
+		const copy = nodes.find(n => n.k === "text" && isRecord(n.p?.actions) && n.p.actions.click === "copy");
 		expect(copy?.p?.href).toBe(URL_LONG);
 		expect(spansText(copy?.p?.spans)).toBe(`URL ${URL_LONG}`);
 		expect(JSON.stringify(root)).toContain("ABCD-1234");
 		expect(JSON.stringify(root)).toContain("Enter the code");
+	});
+
+	test("preview card: Tern offers Open preview, Open in browser, Copy URL and Stop; terminal omits Open in browser", () => {
+		const card = previewCard(ID, "Web server", 3000, "http://localhost:41234/");
+		expect(asCard(JSON.parse(JSON.stringify(card)))).toEqual(card);
+		expect(cardContent(card)).toContain("opened preview of port 3000");
+		expect(cardPlain(card)).toEqual([`☁ Preview of port 3000 on Web server · ${ID}: http://localhost:41234/`, "/cloud preview stop"]);
+
+		setNativeRenderingForTest(true);
+		const seen: [string, CardAct][] = [];
+		const nativeView = renderCard(card, { actions: { run: (t, a) => void seen.push([t, a]) } });
+		const nativeButtons = walk(tree(nativeView)).filter(n => n.p?.role === "omp.btn");
+		expect(nativeButtons.map(b => b.p?.text)).toEqual(["Open preview", "Open in browser ↗", "Copy URL", "Stop"]);
+		nativeView.handlers.onAction?.("preview-stop|3000", { type: "action", key: "", act: "preview-stop|3000", mods: [] });
+		expect(seen).toEqual([[ID, { kind: "preview-stop", port: 3000 }]]);
+
+		setNativeRenderingForTest(false);
+		const termView = renderCard(card);
+		const termButtons = walk(tree(termView)).filter(n => n.p?.role === "omp.btn");
+		expect(termButtons.map(b => b.p?.text)).toEqual(["Open preview ↗", "Copy URL", "Stop"]);
+	});
+
+	test("structured notice card renders kv facts and native table instead of raw monospace lines", () => {
+		setNativeRenderingForTest(true);
+		const card = noticeCard("", "Devices", ["raw line"], "", {
+			facts: [{ k: "Server", v: "cloud.lan", mono: true }],
+			table: {
+				cols: [{ id: "name", head: "Device" }],
+				rows: [{ id: "d1", cells: { name: "laptop" } }],
+			},
+			notes: [{ text: "note text", tone: "muted" }],
+			tone: "success",
+		});
+		expect(asCard(JSON.parse(JSON.stringify(card)))).toEqual(card);
+		const root = tree(renderCard(card));
+		expect(root.p?.tone).toBe("success");
+		const nodes = walk(root);
+		expect(nodes.some(n => n.k === "kv")).toBe(true);
+		expect(nodes.some(n => n.k === "table")).toBe(true);
+		expect(JSON.stringify(root)).not.toContain("raw line");
+		expect(JSON.stringify(root)).toContain("note text");
+	});
+
+	test("turn card links valid pull request URLs directly", () => {
+		setNativeRenderingForTest(true);
+		const d = turnCard({ prUrl: "https://github.com/org/repo/pull/42" });
+		const root = tree(renderCard(d, { expanded: true }));
+		expect(JSON.stringify(root)).toContain('"href":"https://github.com/org/repo/pull/42"');
 	});
 
 	test("a URL that is no web link is shown to copy and never linked", () => {
