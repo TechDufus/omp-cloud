@@ -6,6 +6,8 @@ Each section opens with a one- or two-sentence summary, then groups its entries 
 
 ## Unreleased
 
+## 0.10.0 (2026-12-12)
+
 Editors that host Agent Client Protocol agents can run cloud agents: `omp-cloud acp` makes each editor session a cloud thread, and the event stream can carry a reply as it is written. This is Service API 7.
 
 ### Upgrade notes
