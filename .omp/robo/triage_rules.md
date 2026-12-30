@@ -1,0 +1,5 @@
+Compare the reported service, plugin and omp versions with `CHANGELOG.md` and `docs/architecture.md` (Known limitations). Distinguish a released fix from one under `Unreleased`.
+
+- Setup or VM failure: ask for managed vs checkout, server vs node, vmon tag against `infra/vmon.json`, bare vs nested KVM and the first failing step ID plus redacted error from existing `omp-cloud doctor` output. `health.template` on nested KVM can fail despite `/dev/kvm` existing. Separate first-build delay from failure to resume an idle VM or restore a lost one.
+- Auth failure: distinguish pairing, API authorization and provider login. Ask for listener, device access level and status code. Remote rejects the owner token; `threads` cannot manage logins. The cloud broker has its own login, independent of local omp.
+- Treat cross-thread access, credential exposure, policy bypass or lost saved work as defects, not setup advice. NEVER request or quote pairing codes, sign-in links, tokens, raw config, backups or complete logs. Use sanitized symptoms only.
