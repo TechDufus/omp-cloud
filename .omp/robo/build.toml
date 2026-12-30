@@ -1,0 +1,2 @@
+[recipes.check]
+command = ["bun", "--no-install", "./node_modules/typescript/bin/tsc", "--noEmit"]

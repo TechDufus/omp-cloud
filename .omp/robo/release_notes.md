@@ -1,0 +1,4 @@
+- Implementation check: root `tsc --noEmit` with the locked TypeScript already installed. This excludes the dashboard client and site; it proves neither guest isolation nor VM recovery.
+- CI (`ci.yml`, PRs and `main`): check all three TypeScript projects, site links and `bun test` results. Unit tests need pinned omp. Smoke, VM, plugin, install, update and multi-node scenarios are operator-only; NEVER exercise live units, the broker vault or shared vmon.
+- `CHANGELOG.md` → `## Unreleased`: use flat bullets under Upgrade notes, Added, Changed, Fixed or Security, in that order. Call out operator action for pin, snapshot or access changes. Leave released sections and version bumps to release tooling.
+- Matching `main` paths deploy Pages. Marketplace version changes there can move plugins even for prereleases. Binary publication and announcement require a `v*` tag push (`release.yml`), not a merge; hyphenated tags are prereleases.
