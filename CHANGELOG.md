@@ -10,7 +10,7 @@ Repositories that use git's SHA-256 object format can be handed off.
 
 ### Fixed
 
-- **Handing off a SHA-256 repository.** A thread of a repository made with `git init --object-format=sha256` failed with `could not prepare the VM` before its first turn. The VM, diffs, signing and pushes now use the repository's own object format.
+- **Handing off a SHA-256 repository.** A thread of a repository made with `git init --object-format=sha256` failed with `could not prepare the VM` before its first turn. The VM, cached environments, diffs, signing and pushes now follow the repository's own object format.
 
 ## 0.10.0 (2026-12-12)
 

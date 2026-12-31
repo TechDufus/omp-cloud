@@ -10,7 +10,7 @@ import type { Store } from "../store";
 import type { EnvironmentRow, Thread, ThreadSetup } from "../store/types";
 import type { Vmon } from "../vmon";
 import { ExecError, sandboxExec, shellQuote } from "./exec";
-import { objectFormatOf } from "../git/object-format";
+import { type ObjectFormat, objectFormatOf } from "../git/object-format";
 import { uploadBlob, uploadComposedSource } from "./provision";
 import { VM_WORKSPACE } from "./vm-layout";
 
@@ -39,12 +39,18 @@ export interface EnvironmentKeyInput {
 	run: string;
 	/** The SHA-256 of each cache file at the handoff commit; null for a file the repository lacks. */
 	files: Record<string, string | null>;
+	/** The object format of the repository the setup leaves in the snapshot: a thread of the other format cannot restore over it. */
+	format: ObjectFormat;
 }
 
-/** The SHA-256 (hex) of the template, repository, script and cache-file hashes (in path order): the same inputs always give the same key. */
+/**
+ * The SHA-256 (hex) of the template, repository, script and cache-file hashes (in path order), and the object format when it
+ * is not SHA-1: the same inputs always give the same key, and SHA-1 repositories keep the keys they had before formats were told apart.
+ */
 export function environmentKey(input: EnvironmentKeyInput): string {
 	const files = Object.entries(input.files).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-	return new Bun.CryptoHasher("sha256").update(JSON.stringify({ template: input.template, repo: input.repo, run: input.run, files })).digest("hex");
+	const format = input.format === "sha1" ? {} : { format: input.format };
+	return new Bun.CryptoHasher("sha256").update(JSON.stringify({ template: input.template, repo: input.repo, run: input.run, files, ...format })).digest("hex");
 }
 
 /** The name of the vmon snapshot of an environment: `omp-env-<first 16 hex of the key>`. */
@@ -131,7 +137,7 @@ export async function prepareEnvironment(deps: EnvironmentDeps, input: PrepareIn
 			commit: thread.repo.handoffCommit,
 			paths: setup.cacheFiles,
 		});
-		key = environmentKey({ template, repo: repoKeyOf(thread.repo), run: setup.run, files });
+		key = environmentKey({ template, repo: repoKeyOf(thread.repo), run: setup.run, files, format: objectFormatOf(thread.repo.handoffCommit) });
 	} catch (error) {
 		input.warn(`the repository environment is not available: ${describe(error)}`);
 		return null;

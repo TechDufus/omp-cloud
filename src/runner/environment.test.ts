@@ -8,12 +8,11 @@ import type { EnvironmentRow, NewThread, Thread } from "../store/types";
 import { type EnvironmentDeps, environmentKey, environmentName, evictEnvironments, evictionOrder, type PrepareInput, prepareEnvironment } from "./environment";
 
 const HANDOFF = "c".repeat(40);
-const BASE = "b".repeat(40);
 const TEMPLATE = "omp-agent:18.12.3-aaaaaaaaaaaa";
 const REMOTE = "https://github.com/Owner/Repo.git";
 
 describe("environmentKey", () => {
-	const input = { template: TEMPLATE, repo: "github.com/owner/repo", run: "bun install", files: { "bun.lock": "a".repeat(64), "package-lock.json": null } };
+	const input = { template: TEMPLATE, repo: "github.com/owner/repo", run: "bun install", files: { "bun.lock": "a".repeat(64), "package-lock.json": null }, format: "sha1" as const };
 
 	test("is a 64-hex SHA-256, the same for the same inputs, whatever the order of the files", () => {
 		const key = environmentKey(input);
@@ -22,7 +21,7 @@ describe("environmentKey", () => {
 		expect(environmentKey({ ...input, files: { "package-lock.json": null, "bun.lock": "a".repeat(64) } })).toBe(key);
 	});
 
-	test("changes with a lockfile's contents, with a lockfile appearing or disappearing, the script, the repository and the template", () => {
+	test("changes with a lockfile's contents, with a lockfile appearing or disappearing, the script, the repository, the template and the object format", () => {
 		const key = environmentKey(input);
 		const changed = [
 			{ ...input, files: { ...input.files, "bun.lock": "b".repeat(64) } },
@@ -31,8 +30,13 @@ describe("environmentKey", () => {
 			{ ...input, run: "bun install --frozen-lockfile" },
 			{ ...input, repo: "github.com/owner/other" },
 			{ ...input, template: "omp-agent:18.12.3-bbbbbbbbbbbb" },
+			{ ...input, format: "sha256" as const },
 		].map(environmentKey);
 		expect(new Set([key, ...changed]).size).toBe(changed.length + 1);
+	});
+
+	test("a SHA-1 repository keeps the key it had before formats were told apart, so its cached environments stay in use", () => {
+		expect(environmentKey(input)).toBe("07feca9e4380c6f2b3dd084d19b0df1bf082cff36248bab07af772f56a59c30a");
 	});
 
 	test("the snapshot is named after the first 16 hex characters", () => {
@@ -118,15 +122,16 @@ interface Fixture {
 }
 
 /** A delta thread of `REMOTE` with a setup, over a fake vmon and a sandbox whose setup command `fails` with stderr `failure`. */
-function fixture(options: { failure?: string; hashes?: Record<string, string | null>; id?: string } = {}): Fixture {
+function fixture(options: { failure?: string; hashes?: Record<string, string | null>; id?: string; handoffCommit?: string } = {}): Fixture {
 	const id = options.id ?? "aaaaaaaaaaaa";
+	const handoffCommit = options.handoffCommit ?? HANDOFF;
 	const newThread: NewThread = {
 		owner: "owner",
 		title: "t",
 		prompt: "go",
 		model: "fake/fake-model",
 		thinking: "",
-		repo: { name: "repo", remoteURL: REMOTE, baseRef: "main", baseCommit: BASE, handoffCommit: HANDOFF, localBranch: "main" },
+		repo: { name: "repo", remoteURL: REMOTE, baseRef: "main", baseCommit: "b".repeat(handoffCommit.length), handoffCommit, localBranch: "main" },
 		paths: { home: "", workspace: "" },
 		author: { name: "", email: "" },
 		secretFiles: [],
@@ -251,6 +256,49 @@ describe("prepareEnvironment", () => {
 		expect(store.environment(built?.key ?? "")?.lastUsedAt).toBe("2026-10-22T13:00:00.000Z");
 		expect(store.environment(built?.key ?? "")?.createdAt).toBe("2026-10-22T12:00:00.000Z");
 	});
+
+	for (const [firstFormat, first, second] of [
+		["SHA-1", HANDOFF, "e".repeat(64)],
+		["SHA-256", "e".repeat(64), HANDOFF],
+	] as const) {
+		test(`handoffs that differ only in object format never share an environment, cached or being built (${firstFormat} first)`, async () => {
+			const a = fixture({ handoffCommit: first });
+			const b = fixture({ id: "bbbbbbbbbbbb", handoffCommit: second });
+			a.deps.vmon.snapshot = async () => "disk-a";
+			b.deps.vmon.snapshot = async () => "disk-b";
+			const gate = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			const slow = a.deps.vmon.create;
+			a.deps.vmon.create = async (...args) => {
+				entered.resolve();
+				await gate.promise;
+				return slow(...args);
+			};
+			const pendingA = prepareEnvironment(a.deps, a.input);
+			await entered.promise;
+			// The second finishes its own build while the first one's is still running.
+			const builtB = await prepareEnvironment(b.deps, b.input);
+			gate.resolve();
+			const builtA = await pendingA;
+			expect(builtA?.key).not.toBe(builtB?.key);
+			for (const [built, commit] of [
+				[a, first],
+				[b, second],
+			] as const) {
+				expect(built.created).toHaveLength(1);
+				expect(built.commands).toContain(`git init -q --object-format=${commit.length === 64 ? "sha256" : "sha1"} '/home/user/work'`);
+			}
+			// Afterwards: each finds its own disk.
+			for (const [id, commit, snapshotId] of [
+				["cccccccccccc", first, "disk-a"],
+				["dddddddddddd", second, "disk-b"],
+			] as const) {
+				const again = fixture({ id, handoffCommit: commit });
+				expect((await prepareEnvironment(again.deps, again.input))?.snapshotId).toBe(snapshotId);
+				expect(again.created).toEqual([]);
+			}
+		});
+	}
 
 	test("a changed lockfile prepares the environment again, next to the old one", async () => {
 		const first = fixture();

@@ -543,9 +543,13 @@ export class GitService {
 		await this.#initBare(cache, commit);
 	}
 
-	/** Creates a bare repository of the object format that `commit`, a full object name, belongs to. */
+	/**
+	 * Creates a bare repository of the object format that `commit`, a full object name, belongs to. SHA-1 is asked for through
+	 * the configuration: a host's git from before `--object-format` (2.28) ignores it, and one that defaults to SHA-256 obeys it.
+	 */
 	async #initBare(path: string, commit: string): Promise<void> {
-		await this.#ok(["init", "--bare", "--quiet", `--object-format=${objectFormatOf(commit)}`, path], { timeoutMs: LOCAL_TIMEOUT_MS });
+		const init = objectFormatOf(commit) === "sha1" ? ["-c", "init.defaultObjectFormat=sha1", "init"] : ["init", "--object-format=sha256"];
+		await this.#ok([...init, "--bare", "--quiet", path], { timeoutMs: LOCAL_TIMEOUT_MS });
 	}
 
 	/** Runs `fn` after every earlier operation on the same cache finished. */
