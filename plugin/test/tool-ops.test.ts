@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { z } from "@oh-my-pi/omptype/zod";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
@@ -28,6 +28,8 @@ import {
 	type ToolResult,
 } from "../src/tool";
 import { renderCall, renderResult } from "../src/tool-view";
+
+afterEach(() => LIVE_AGENTS.clear());
 import type { FollowState, PullResult } from "../src/verbs";
 import type { WaitOptions, WaitResult } from "../src/wait";
 import { UserError, type Capacity, type DiffStatResult, type DiffTextResult, type EventsPage, type FileResult, type Host, type IrcReceiptKind, type Question, type SentMessage, type ThreadDetail, type ThreadOrigin, type ThreadsPage, type TreeResult, type TurnTextPage, type Whoami } from "../src/types";

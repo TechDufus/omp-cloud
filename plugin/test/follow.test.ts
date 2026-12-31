@@ -1,9 +1,11 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CardDetails } from "../src/cards";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AGENT_IDS, type CardDetails } from "../src/cards";
+import { THREAD_ENTRY } from "../src/deliver";
 import { CloudError } from "../src/errors";
-import type { ThreadSummary } from "../src/types";
+import type { ThreadDetail, ThreadSummary } from "../src/types";
 import { Cloud } from "../src/verbs";
 import { detail, event, pending, question, summary, turn } from "./builders";
 import { cloudEnv, fakeHost, fakePi, until, type FakeHost, type FakePi } from "./fakes";
@@ -13,12 +15,19 @@ afterEach(cleanup);
 
 const ID = "k3x9fa2m7q1z";
 const OTHER = "p4m8c6w2n5t1";
+const IDLE = "q7r2d9x4v8b3";
 const ENC = new TextEncoder();
 
 const state = {
 	listed: [] as ThreadSummary[],
 	detail: detail(),
+	extra: new Map<string, ThreadDetail>(),
 	stream: undefined as ReadableStreamDefaultController<Uint8Array> | undefined,
+	streams: 0,
+	listGate: undefined as Promise<void> | undefined,
+	detailGate: undefined as Promise<void> | undefined,
+	listHits: 0,
+	detailHits: [] as string[],
 	/** The thread was deleted behind the plugin's back. */
 	gone: false,
 	/** How many times the plugin posted a stop for the thread. */
@@ -40,26 +49,54 @@ const asking = () =>
 function reset(): void {
 	state.listed = [summary({ id: ID, name: "Fix greeting bug", title: "Add Greet" })];
 	state.detail = working();
+	state.extra = new Map();
 	state.stream = undefined;
+	state.streams = 0;
+	state.listGate = undefined;
+	state.detailGate = undefined;
+	state.listHits = 0;
+	state.detailHits = [];
 	state.gone = false;
 	state.stops = 0;
 }
 
 let server: Bun.Server<undefined>;
 
-beforeAll(() => {
+beforeEach(() => {
+	reset();
 	server = Bun.serve({
 		port: 0,
 		idleTimeout: 0,
 		async fetch(req) {
 			const p = new URL(req.url).pathname;
 			const T = `/api/v1/threads/${ID}`;
-			if (req.method === "GET" && p === "/api/v1/threads") return Response.json({ threads: state.listed });
-			if (req.method === "GET" && p === T) return state.gone ? Response.json({ error: "no such thread" }, { status: 404 }) : Response.json(state.detail);
-			if (req.method === "GET" && p === `${T}/events`) {
+			if (req.method === "GET" && p === "/api/v1/threads") {
+				state.listHits++;
+				if (state.listGate) await state.listGate;
+				return Response.json({ threads: state.listed });
+			}
+			const detailMatch = req.method === "GET" ? /^\/api\/v1\/threads\/([^/]+)$/.exec(p) : null;
+			if (detailMatch) {
+				const id = detailMatch[1] ?? "";
+				state.detailHits.push(id);
+				if (state.detailGate) await state.detailGate;
+				if (id === ID) return state.gone ? Response.json({ error: "no such thread" }, { status: 404 }) : Response.json(state.detail);
+				const found = state.extra.get(id);
+				if (found) return Response.json(found);
+				return Response.json({ error: "no such thread" }, { status: 404 });
+			}
+			const eventsMatch = req.method === "GET" ? /^\/api\/v1\/threads\/([^/]+)\/events$/.exec(p) : null;
+			if (eventsMatch && (eventsMatch[1] === ID || state.extra.has(eventsMatch[1] ?? ""))) {
+				state.streams++;
+				let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
 				const body = new ReadableStream<Uint8Array>({
-					start: c => void (state.stream = c),
-					cancel: () => void (state.stream = undefined),
+					start: c => {
+						ctrl = c;
+						state.stream = c;
+					},
+					cancel: () => {
+						if (state.stream === ctrl) state.stream = undefined;
+					},
 				});
 				return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 			}
@@ -72,10 +109,6 @@ beforeAll(() => {
 	});
 });
 
-afterAll(() => server.stop(true));
-
-beforeEach(reset);
-
 const live: { cloud: Cloud; host: FakeHost }[] = [];
 let manager: AsyncJobManager | undefined;
 
@@ -84,6 +117,7 @@ afterEach(async () => {
 		await cloud.handle("unwatch", host.host as never);
 		cloud.shutdown();
 	}
+	await server.stop(true);
 	AsyncJobManager.setInstance(undefined);
 	await manager?.dispose({ timeoutMs: 100 });
 	manager = undefined;
@@ -96,9 +130,9 @@ interface Rig {
 }
 
 /** A Cloud on a fresh session, with omp's real job manager installed as the host's when `jobs`. */
-async function setup(jobs = false): Promise<Rig> {
+async function setup(jobs = false, entries: unknown[] = []): Promise<Rig> {
 	const env = await cloudEnv(`url: http://127.0.0.1:${server.port}\ntoken: tok\n`);
-	const host = fakeHost({ cwd: await tmp("omp-cloud-cwd-") });
+	const host = fakeHost({ cwd: await tmp("omp-cloud-cwd-"), entries });
 	const pi = fakePi({ settings: Settings.isolated() });
 	const cloud = new Cloud(pi.pi, "/own", env, await tmp("omp-cloud-home-"), () => {}, { notify: () => {}, write: () => {} });
 	if (jobs) {
@@ -369,5 +403,78 @@ describe("cancelling a cloud job in omp", () => {
 		expect(r.pi.sent).toEqual([]);
 		expect(r.host.notes.filter(n => n[0].includes("was cancelled in omp"))).toEqual([]);
 		expect(state.stops).toBe(0);
+	});
+});
+
+describe("cancellation during lookup and session restore", () => {
+	const threadEntry = (thread: string) => ({ type: "custom", customType: THREAD_ENTRY, data: { thread, origin: "user" } });
+
+	test("/cloud unwatch while /cloud watch is still resolving its target opens no SSE connection", async () => {
+		const gate = Promise.withResolvers<void>();
+		state.detailGate = gate.promise;
+		const r = await setup();
+
+		const watching = r.cloud.handle(`watch ${ID}`, r.host.host as never);
+		await until(() => state.detailHits.includes(ID));
+		await r.cloud.handle("unwatch", r.host.host as never);
+		gate.resolve();
+		await watching;
+
+		expect(state.streams).toBe(0);
+		expect(state.detailHits).toEqual([ID]);
+		expect(r.cloud.followState(ID).followed).toBe(false);
+		expect(r.pi.sent).toEqual([]);
+	});
+
+	test("shutdown while followSession is blocked on listing threads opens no follower and registers no agent", async () => {
+		const gate = Promise.withResolvers<void>();
+		state.listGate = gate.promise;
+		state.listed = [
+			summary({ id: ID, name: "Fix greeting bug", title: "Add Greet", phase: "working" }),
+			summary({ id: IDLE, name: "Done task", title: "Already idle", phase: "idle" }),
+		];
+		state.extra.set(IDLE, detail({ id: IDLE, name: "Done task", title: "Already idle", phase: "idle", turns: [turn(1, { title: "Done", reply: "Ready." })] }));
+		const r = await setup(false, [threadEntry(ID), threadEntry(IDLE)]);
+
+		const restoring = r.cloud.followSession(r.host.host);
+		await until(() => state.listHits === 1);
+		r.cloud.shutdown();
+		gate.resolve();
+		await restoring;
+
+		expect(state.streams).toBe(0);
+		expect(state.detailHits).toEqual([]);
+		expect(r.cloud.followState(ID).followed).toBe(false);
+		expect(AGENT_IDS.get(ID)).toBeUndefined();
+		expect(AGENT_IDS.get(IDLE)).toBeUndefined();
+		expect(AgentRegistry.global().list().filter(a => a.kind === "sub")).toEqual([]);
+	});
+
+	test("shutdown while followSession is watching the first active thread cancels the loop before later threads or idle agents", async () => {
+		const gate = Promise.withResolvers<void>();
+		state.detailGate = gate.promise;
+		state.listed = [
+			summary({ id: ID, name: "First active", title: "First", phase: "working" }),
+			summary({ id: OTHER, name: "Second active", title: "Second", phase: "working" }),
+			summary({ id: IDLE, name: "Idle task", title: "Idle", phase: "idle" }),
+		];
+		state.extra.set(OTHER, detail({ id: OTHER, name: "Second active", title: "Second", phase: "working", turns: [turn(1, { state: "running" })] }));
+		state.extra.set(IDLE, detail({ id: IDLE, name: "Idle task", title: "Idle", phase: "idle", turns: [turn(1, { title: "Done", reply: "Ready." })] }));
+		const r = await setup(false, [threadEntry(ID), threadEntry(OTHER), threadEntry(IDLE)]);
+
+		const restoring = r.cloud.followSession(r.host.host);
+		await until(() => state.detailHits.includes(ID));
+		r.cloud.shutdown();
+		gate.resolve();
+		await restoring;
+
+		expect(state.streams).toBe(0);
+		expect(state.detailHits).toEqual([ID]);
+		expect(r.cloud.followState(ID).followed).toBe(false);
+		expect(r.cloud.followState(OTHER).followed).toBe(false);
+		expect(AGENT_IDS.get(ID)).toBeUndefined();
+		expect(AGENT_IDS.get(OTHER)).toBeUndefined();
+		expect(AGENT_IDS.get(IDLE)).toBeUndefined();
+		expect(AgentRegistry.global().list().filter(a => a.kind === "sub")).toEqual([]);
 	});
 });

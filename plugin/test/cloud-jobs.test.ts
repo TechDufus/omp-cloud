@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobError, AsyncJobManager, type AsyncJob, type AsyncJobDetails } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { JobWidgetRegistry } from "@oh-my-pi/pi-coding-agent/job-widgets/types";
 import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
+import { LIVE_AGENTS } from "../src/agent-node";
 import { CARD_VERSION, type CardDetails } from "../src/cards";
 import { cloudErrorFromStatus } from "../src/errors";
 import { isRecord } from "../src/guards";
@@ -16,6 +17,8 @@ import { fakeHost, fakePi, lastLines, until, type FakeHost } from "./fakes";
 
 const ID = "aaaaaak3x9fa";
 const JOB = "FixGreetingBug";
+
+afterEach(() => LIVE_AGENTS.clear());
 
 /** A running turn 1 of a named thread. */
 const running = (over: Partial<ThreadDetail> = {}): ThreadDetail =>

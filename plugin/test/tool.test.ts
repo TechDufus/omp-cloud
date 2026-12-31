@@ -53,6 +53,7 @@ const state = {
 	detail: detail(),
 	bundle: undefined as string | undefined,
 	stream: undefined as ReadableStreamDefaultController<Uint8Array> | undefined,
+	streams: 0,
 	created: summary(),
 	irc: noIrc,
 };
@@ -70,6 +71,8 @@ function reset(): void {
 	state.listed = [summary({ id: ID, title: "Add Greet", phase: "waiting", question: pending({ turn: 1, id: 2, text: "Which database?" }) })];
 	state.detail = detail({ id: ID, title: "Add Greet", phase: "idle", turns: [turn(1)] });
 	state.bundle = undefined;
+	state.stream = undefined;
+	state.streams = 0;
 	state.created = summary({ id: ID, title: "Add Greet", phase: "starting", turns: 0, warnings: ["model x is not available; using y"] });
 	state.irc = noIrc;
 }
@@ -77,7 +80,11 @@ function reset(): void {
 const sseBytes = new TextEncoder();
 let server: Bun.Server<undefined>;
 
-beforeAll(() => {
+/** Everything a test started, so afterEach can stop its watchers and streams. */
+const live: { cloud: Cloud; host: FakeHost }[] = [];
+
+beforeEach(() => {
+	reset();
 	server = Bun.serve({
 		port: 0,
 		idleTimeout: 0,
@@ -97,9 +104,16 @@ beforeAll(() => {
 			if (req.method === "GET" && p === "/api/v1/threads") return Response.json({ threads: state.listed });
 			if (req.method === "GET" && p === T) return Response.json(state.detail);
 			if (req.method === "GET" && p === `${T}/events`) {
+				let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
 				const body = new ReadableStream<Uint8Array>({
-					start: c => void (state.stream = c),
-					cancel: () => void (state.stream = undefined),
+					start: c => {
+						ctrl = c;
+						state.stream = c;
+						state.streams++;
+					},
+					cancel: () => {
+						if (state.stream === ctrl) state.stream = undefined;
+					},
 				});
 				return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 			}
@@ -129,19 +143,13 @@ beforeAll(() => {
 	});
 });
 
-afterAll(() => server.stop(true));
-
-beforeEach(reset);
-
-/** Everything a test started, so afterEach can stop its watchers and streams. */
-const live: { cloud: Cloud; host: FakeHost }[] = [];
-
 afterEach(async () => {
 	for (const { cloud, host } of live.splice(0)) {
 		await cloud.handle("unwatch", host.host as never);
 		// The agents it registered live in omp's process-wide registry: a later test file must not find them taken.
 		cloud.shutdown();
 	}
+	await server.stop(true);
 });
 
 /** Sends one SSE message of the thread's event stream; waits until the plugin has connected. */
@@ -755,6 +763,7 @@ describe("how a model's agent reaches it: one delivery for each turn", () => {
 		await until(() => !cloud.followState(ID).followed);
 
 		// The model wakes it with a message; the service queues the turn the message started.
+		const prevStreams = state.streams;
 		let ircId = "";
 		state.irc = body => {
 			ircId = body.id;
@@ -766,7 +775,7 @@ describe("how a model's agent reaches it: one delivery for each turn", () => {
 		expect(sent.isError).toBeUndefined();
 		expect(sent.content[0]?.text).toContain("woken");
 
-		await until(() => cloud.jobOf(ID) !== undefined);
+		await until(() => cloud.jobOf(ID) !== undefined && state.streams > prevStreams && state.stream !== undefined);
 		const wokenJob = cloud.jobOf(ID) ?? "";
 		state.detail = detail({ id: ID, phase: "idle", turns: [first, turn(2, { text: "also the farewell", reply: "Second.", origin: "irc", ircFrom: "Main", ircId })] });
 		await pushTurn("turn_done", 2, 2);

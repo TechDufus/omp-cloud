@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { DashboardForwarder, type ForwarderOptions, IDLE_STOP_MS, SESSION_IDLE_MS } from "../src/forwarder";
 import { until } from "./fakes";
 
@@ -18,11 +18,16 @@ let base = "";
 let seen: Seen[] = [];
 /** Set once the fake service notices the relayed event stream going away. */
 let streamEnded = false;
+let currentService: Bun.Server<undefined> | undefined;
 
 const encoder = new TextEncoder();
 
-beforeAll(() => {
-	service = Bun.serve({
+const started: DashboardForwarder[] = [];
+
+beforeEach(() => {
+	seen = [];
+	streamEnded = false;
+	const created = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		fetch: async req => {
@@ -36,14 +41,13 @@ beforeAll(() => {
 			}
 			if (url.pathname === "/api/v1/threads/x/answer") return new Response(body, { headers: { "content-type": req.headers.get("content-type") ?? "text/plain" } });
 			if (url.pathname === "/api/v1/threads/x/events") {
-				req.signal.addEventListener("abort", () => {
-					streamEnded = true;
-				});
+				const markEnded = () => {
+					if (currentService === created) streamEnded = true;
+				};
+				req.signal.addEventListener("abort", markEnded);
 				const stream = new ReadableStream<Uint8Array>({
 					start: controller => controller.enqueue(encoder.encode("data: 1\n\n")),
-					cancel: () => {
-						streamEnded = true;
-					},
+					cancel: markEnded,
 				});
 				return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
 			}
@@ -56,20 +60,15 @@ beforeAll(() => {
 			return Response.json({ error: "not found" }, { status: 404 });
 		},
 	});
+	service = created;
+	currentService = created;
 	base = `http://127.0.0.1:${service.port}`;
 });
 
-afterAll(() => service.stop(true));
-
-const started: DashboardForwarder[] = [];
-
-beforeEach(() => {
-	seen = [];
-	streamEnded = false;
-});
-
-afterEach(() => {
+afterEach(async () => {
+	currentService = undefined;
 	for (const f of started.splice(0)) f.stop();
+	await service.stop(true);
 });
 
 function start(options: Partial<ForwarderOptions> = {}): DashboardForwarder {
