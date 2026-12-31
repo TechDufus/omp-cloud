@@ -313,6 +313,13 @@ describe("repo", () => {
 		rejected(delta({ baseCommit: "B".repeat(40) }));
 	});
 
+	test("baseCommit and handoffCommit are ids of one object format", () => {
+		const [sha1, sha256] = ["a".repeat(40), "a".repeat(64)];
+		expect(parseCreateRequest(delta({ baseCommit: sha256, handoffCommit: sha256 })).thread.repo.baseCommit).toBe(sha256);
+		rejected(delta({ baseCommit: sha1, handoffCommit: sha256 }));
+		rejected(delta({ baseCommit: sha256, handoffCommit: sha1 }));
+	});
+
 	test("name is required", () => {
 		rejected(request({ repo: { name: "" } }));
 	});

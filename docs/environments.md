@@ -58,7 +58,7 @@ The launch card has an `env setup` row (`cached by bun.lock`, `cached by the def
 
 ### How an environment is found or built
 
-When the service creates a thread's VM it computes the environment's **key**: the SHA-256 of the template name, the repository (`<host>/<path>`, or `local/<name>` without a remote), the script and the SHA-256 of each cache file at the handoff commit (a missing file counts as missing), in path order. The key names the snapshot, `omp-env-<first 16 hex characters>`. Then:
+When the service creates a thread's VM it computes the environment's **key**: the SHA-256 of the template name, the repository (`<host>/<path>`, or `local/<name>` without a remote), the script and the SHA-256 of each cache file at the handoff commit (a missing file counts as missing), in path order. A repository in git's SHA-256 object format adds that format; the keys of SHA-1 repositories do not mention one. The key names the snapshot, `omp-env-<first 16 hex characters>`. Then:
 
 1. **Cached.** The VM is created from the snapshot, and a `vm` event says `using the cached environment <name>`. The thread's normal provisioning runs on top: the repository is restored at its handoff commit, and `git clean -fdq` removes untracked files the snapshot left while keeping the **ignored** ones. Dependencies stay if the repository ignores them (`node_modules/`, `.venv/`, `target/`, a `deps/` that `.gitignore` lists); a dependency directory the repository does not ignore is cleaned away.
 2. **Not cached, and this is the thread's first VM.** The service builds it, then creates the VM from the new snapshot. First means the thread has no recorded result yet and is not archived.

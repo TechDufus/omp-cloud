@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LoginManager } from "../auth/login";
 import { GitService } from "../git";
+import { type ObjectFormat, objectFormatOf } from "../git/object-format";
 import { isRecord } from "../guards";
 import { Settings } from "../settings";
 import { Store } from "../store";
@@ -61,11 +62,11 @@ const WIDE = ["é1", "é2", "é3"].join("\n");
  * Two commits on the owner's side (c1 = the remote's, c2 = the handoff), then two VM turns: turn 1 modifies a file, adds
  * one, deletes one, renames one and changes a binary file; turn 2 adds a file and appends to a.txt.
  */
-async function buildRepos(dir: string): Promise<Repos> {
+async function buildRepos(dir: string, format: ObjectFormat): Promise<Repos> {
 	const source = join(dir, "source");
 	const work = join(dir, "work");
-	await mkdir(source);
-	await run(source, "init", "-q", "-b", "main");
+	await mkdir(source, { recursive: true });
+	await run(source, "init", "-q", "-b", "main", `--object-format=${format}`);
 	await writeFile(join(source, "a.txt"), "one\n");
 	await writeFile(join(source, "b.txt"), "b\n");
 	await writeFile(join(source, "n.txt"), "name\nline2\nline3\nline4\nline5\n");
@@ -148,28 +149,33 @@ interface ThreadSetup {
 	delta?: boolean;
 	source?: boolean;
 	result?: "full" | "thin" | "garbage" | null;
+	/** The repository the thread was handed off from; the SHA-1 one by default. */
+	from?: Repos;
 }
 
 let repos: Repos;
+let sha256Repos: Repos;
 
 /** A thread whose turns recorded `setup.heads` (null: the turn ended without a head), with the stored blobs it asks for. */
 async function seedThread(setup: ThreadSetup): Promise<string> {
 	const id = setup.id ?? ID;
 	const delta = setup.delta === true;
+	const from = setup.from ?? repos;
 	store.createThread(
 		id,
-		newThread({ handoffCommit: repos.c2, ...(delta ? { remoteURL: REMOTE, baseRef: "main", baseCommit: repos.c1 } : {}) }),
+		newThread({ handoffCommit: from.c2, ...(delta ? { remoteURL: REMOTE, baseRef: "main", baseCommit: from.c1 } : {}) }),
 	);
 	const bytes = async (path: string): Promise<Uint8Array> => new Uint8Array(await Bun.file(path).arrayBuffer());
-	if (setup.source !== false && !delta) await store.putBlob(id, "source.bundle", await bytes(repos.sourceBundle), 1 << 26);
+	if (setup.source !== false && !delta) await store.putBlob(id, "source.bundle", await bytes(from.sourceBundle), 1 << 26);
 	if (delta) {
-		const cache = join(dir, "git", "cache", `${new Bun.CryptoHasher("sha256").update(git.normalize(REMOTE)).digest("hex")}.git`);
-		await run(dir, "init", "-q", "--bare", cache);
-		await run(cache, "fetch", "-q", "--no-tags", repos.sourceBundle, `+refs/omp-cloud/handoff:refs/omp-cloud/threads/${id}/handoff`);
+		const format = objectFormatOf(from.c2);
+		const cache = join(dir, "git", "cache", `${new Bun.CryptoHasher("sha256").update(git.normalize(REMOTE)).digest("hex")}${format === "sha256" ? ".sha256.git" : ".git"}`);
+		await run(dir, "init", "-q", "--bare", `--object-format=${format}`, cache);
+		await run(cache, "fetch", "-q", "--no-tags", from.sourceBundle, `+refs/omp-cloud/handoff:refs/omp-cloud/threads/${id}/handoff`);
 	}
 	const result = setup.result === undefined ? (delta ? "thin" : "full") : setup.result;
 	if (result === "garbage") await store.putBlob(id, "result.bundle", new TextEncoder().encode("not a bundle"), 1 << 20);
-	else if (result !== null) await store.putBlob(id, "result.bundle", await bytes(result === "thin" ? repos.thinResult : repos.fullResult), 1 << 26);
+	else if (result !== null) await store.putBlob(id, "result.bundle", await bytes(result === "thin" ? from.thinResult : from.fullResult), 1 << 26);
 	for (const [index, head] of setup.heads.entries()) {
 		if (index > 0) store.enqueueTurn(id, `turn ${index + 1}`, OWNER);
 		store.startNextTurn(id);
@@ -211,7 +217,8 @@ afterEach(async () => {
 
 beforeAll(async () => {
 	root = await mkdtemp(join(tmpdir(), "omp-cloud-inspect-repos-"));
-	repos = await buildRepos(root);
+	repos = await buildRepos(join(root, "sha1"), "sha1");
+	sha256Repos = await buildRepos(join(root, "sha256"), "sha256");
 });
 
 afterAll(async () => {
@@ -402,11 +409,17 @@ describe("GET /threads/{id}/diff", () => {
 		log.mockRestore();
 	});
 
-	test("a delta thread reads its base from the git cache and its thin result bundle", async () => {
-		await seedThread({ heads: [repos.h1, repos.h2], delta: true });
+	test("a full-history thread of a SHA-256 repository reads its stored bundles", async () => {
+		await seedThread({ heads: [sha256Repos.h1, sha256Repos.h2], from: sha256Repos });
+		expect(await jsonOf(await get(`${base()}/diff?stat=1`))).toMatchObject({ base: sha256Repos.c2, head: sha256Repos.h2, insertions: 6, deletions: 1 });
+	});
+
+	test.each(["sha1", "sha256"] as const)("a delta thread reads its base from the git cache and its thin result bundle (%s)", async format => {
+		const from = format === "sha1" ? repos : sha256Repos;
+		await seedThread({ heads: [from.h1, from.h2], delta: true, from });
 
 		const body = await jsonOf(await get(`${base()}/diff?stat=1`));
-		expect(body).toMatchObject({ base: repos.c2, head: repos.h2, insertions: 6, deletions: 1 });
+		expect(body).toMatchObject({ base: from.c2, head: from.h2, insertions: 6, deletions: 1 });
 		expect(Object.keys(filesOf(body)).sort()).toEqual(["a.txt", "b.txt", "bin.dat", "c.txt", "renamed.txt", "wide.txt"]);
 		// Requests on the same cache queue behind each other and all succeed.
 		const answers = await Promise.all([get(`${base()}/diff?turn=1`), get(`${base()}/diff?turn=2`), get(`${base()}/tree?ref=base`)]);

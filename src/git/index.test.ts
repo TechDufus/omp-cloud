@@ -3,8 +3,10 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type GitHttpServer, serveGitHttp } from "../../test/git-http";
-import { generateSigningKey } from "./sshsig";
+import { generateSigningKey, sshPublicKey } from "./sshsig";
 import { GitHubAppNotInstalled } from "../github/app";
+import { localExec } from "../runner/exec";
+import { adoptSigned, finalizeTurn, restoreRepo } from "../runner/git";
 import { GitError, GitService, type PushInput, type SignInput } from "./index";
 
 setDefaultTimeout(60_000);
@@ -154,7 +156,7 @@ describe("prepare and composeSource over authenticated http", () => {
 		const source = await bundleOf(c1, base);
 
 		await service.prepare(ID, repoOf(c1), source);
-		const composed = await service.composeSource(ID, server.url("app"));
+		const composed = await service.composeSource(ID, server.url("app"), base);
 		try {
 			expect(await git(work, "bundle", "list-heads", composed.path)).toBe(`${c1} refs/omp-cloud/handoff`);
 			const fresh = await mkdtemp(join(root, "fresh-"));
@@ -173,7 +175,7 @@ describe("prepare and composeSource over authenticated http", () => {
 	test("a handoff at the base needs no source", async () => {
 		const service = await open();
 		await service.prepare(ID, repoOf(base), null);
-		const composed = await service.composeSource(ID, server.url("app"));
+		const composed = await service.composeSource(ID, server.url("app"), base);
 		try {
 			expect(await git(work, "bundle", "list-heads", composed.path)).toBe(`${base} refs/omp-cloud/handoff`);
 		} finally {
@@ -214,7 +216,7 @@ describe("prepare and composeSource over authenticated http", () => {
 		const service = await open();
 		await Promise.all([service.prepare(ID, repoOf(base), null), service.prepare(OTHER_ID, repoOf(base), null)]);
 		for (const id of [ID, OTHER_ID]) {
-			const composed = await service.composeSource(id, server.url("app"));
+			const composed = await service.composeSource(id, server.url("app"), base);
 			await composed.release();
 		}
 	});
@@ -224,8 +226,8 @@ describe("prepare and composeSource over authenticated http", () => {
 		await service.prepare(ID, repoOf(base), null);
 		await service.prepare(OTHER_ID, repoOf(base), null);
 		await service.forget(ID);
-		await expect(service.composeSource(ID, server.url("app"))).rejects.toThrow(`holds no handoff of thread ${ID}`);
-		const composed = await service.composeSource(OTHER_ID, server.url("app"));
+		await expect(service.composeSource(ID, server.url("app"), base)).rejects.toThrow(`holds no handoff of thread ${ID}`);
+		const composed = await service.composeSource(OTHER_ID, server.url("app"), base);
 		await composed.release();
 		await service.forget("cccccccccccc");
 	});
@@ -236,7 +238,7 @@ describe("prepare and composeSource over authenticated http", () => {
 
 	test("the compose scratch space is removed when composing fails", async () => {
 		const service = await open();
-		await expect(service.composeSource(ID, server.url("app"))).rejects.toThrow();
+		await expect(service.composeSource(ID, server.url("app"), base)).rejects.toThrow();
 		expect(await readdir(join(dataDir, "git", "tmp"))).toEqual([]);
 	});
 });
@@ -334,7 +336,7 @@ describe("the token", () => {
 		const service = await open({ gitBinary: wrapper });
 		const c1 = await commit(work, "c.txt", "three\n");
 		await service.prepare(ID, repoOf(c1), await bundleOf(c1, base));
-		const composed = await service.composeSource(ID, server.url("app"));
+		const composed = await service.composeSource(ID, server.url("app"), base);
 		await composed.release();
 
 		const calls = await readFile(log, "utf8");
@@ -897,4 +899,87 @@ describe("fileHashes", () => {
 		await expect(service.fileHashes({ threadId: ID, remoteURL: server.url("app"), baseCommit: "", sourceBundle: null, commit: base, paths: ["a.txt"] })).rejects.toThrow("the thread's source bundle is not stored");
 		expect(await readdir(join(dataDir, "git", "tmp"))).toEqual([]);
 	});
+});
+
+describe("a SHA-256 repository", () => {
+	const BRANCH = `omp-cloud/${ID}`;
+
+	for (const kind of ["delta", "full-history"] as const) {
+		test(`goes from a ${kind} handoff through the VM, signing, inspection and a push, past a SHA-1 cache of its remote`, async () => {
+			const dir = await mkdtemp(join(root, "sha256-"));
+			const name = `sha256-${kind}`;
+			const bare = join(remotes, `${name}.git`);
+			const owner = join(dir, "owner");
+			await git(root, "init", "-q", "--bare", "-b", "main", "--object-format=sha256", bare);
+			await git(root, "init", "-q", "-b", "main", "--object-format=sha256", owner);
+			const pushedBase = await commit(owner, "a.txt", "one\n");
+			await git(owner, "push", "-q", bare, "main");
+			const handoff = await commit(owner, "b.txt", "two\n");
+			await git(owner, "update-ref", "refs/omp-cloud/handoff", handoff);
+			const delta = kind === "delta";
+			const baseCommit = delta ? pushedBase : "";
+			const uploaded = join(dir, "source.bundle");
+			await git(owner, "bundle", "create", uploaded, "refs/omp-cloud/handoff", ...(delta ? [`^${pushedBase}`] : []));
+
+			const service = await open();
+			const remoteURL = server.url(name);
+			// The remote had a SHA-1 life: its cache holds another thread's handoff.
+			const older = join(dataDir, "git", "cache", `${new Bun.CryptoHasher("sha256").update(service.normalize(remoteURL)).digest("hex")}.git`);
+			await git(root, "init", "-q", "--bare", "--object-format=sha1", older);
+			await git(older, "fetch", "-q", work, `${base}:refs/omp-cloud/threads/${OTHER_ID}/handoff`);
+
+			const exec = localExec();
+			const workspace = join(dir, "work");
+			const restore = (bundlePath: string) => restoreRepo(exec, { workspace, bundlePath, branch: BRANCH, handoffCommit: handoff, author: { name: "", email: "" }, remoteURL });
+			if (delta) {
+				await service.prepare(ID, { remoteURL, baseRef: "main", baseCommit, handoffCommit: handoff }, uploaded);
+				const composed = await service.composeSource(ID, remoteURL, handoff);
+				await restore(composed.path);
+				await composed.release();
+			} else {
+				await restore(uploaded);
+			}
+			await writeFile(join(workspace, "c.txt"), "three\n");
+			const resultBundle = join(dir, "result.bundle");
+			const turn = await finalizeTurn(exec, { workspace, branch: BRANCH, baseCommit, message: "turn one", uploadedHead: "", bundlePath: resultBundle });
+
+			const sourceBundle = delta ? null : uploaded;
+			const { privatePem } = generateSigningKey();
+			const signed = await service.signResult(ID, {
+				remoteURL,
+				baseCommit,
+				handoffCommit: handoff,
+				uploadedHead: "",
+				sourceBundle,
+				resultBundle,
+				branch: BRANCH,
+				head: turn.head,
+				privatePem,
+				committer: null,
+			});
+			if (signed === null) throw new Error("expected a signed result");
+			await adoptSigned(exec, { workspace, bundlePath: signed.bundlePath, branch: BRANCH, head: signed.head });
+			expect(await git(workspace, "rev-parse", "HEAD")).toBe(signed.head);
+			const signers = join(dir, "allowed_signers");
+			await writeFile(signers, `* ${sshPublicKey(privatePem, "")}\n`);
+			// Throws unless git accepts the signature.
+			await git(workspace, "-c", "gpg.format=ssh", "-c", `gpg.ssh.allowedSignersFile=${signers}`, "verify-commit", signed.head);
+			expect(await git(workspace, "cat-file", "commit", signed.head)).toContain("\ngpgsig-sha256 -----BEGIN SSH SIGNATURE-----");
+
+			const source = { threadId: ID, remoteURL, baseCommit, handoffCommit: handoff, sourceBundle, resultBundle: signed.bundlePath, resultBranch: BRANCH };
+			expect(await service.inspect(source, inspection => inspection.has(signed.head))).toBe(true);
+			expect(await service.fileHashes({ threadId: ID, remoteURL, baseCommit, sourceBundle, commit: handoff, paths: ["b.txt"] })).toEqual({
+				"b.txt": new Bun.CryptoHasher("sha256").update("two\n").digest("hex"),
+			});
+			const outcome = await service.push(ID, { remoteURL, bundlePath: signed.bundlePath, localBranch: BRANCH, head: signed.head, target: BRANCH, protectedPatterns: [] });
+			expect(outcome).toEqual({ pushed: true, error: "", defaultBranch: "main" });
+			expect(await git(bare, "rev-parse", `refs/heads/${BRANCH}`)).toBe(signed.head);
+			expect(await git(bare, "show", `refs/heads/${BRANCH}:c.txt`)).toBe("three");
+			await signed.dispose();
+
+			const kept = await service.composeSource(OTHER_ID, remoteURL, base);
+			expect(await git(work, "bundle", "list-heads", kept.path)).toBe(`${base} refs/omp-cloud/handoff`);
+			await kept.release();
+		});
+	}
 });

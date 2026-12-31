@@ -479,6 +479,10 @@ export function parseCreateRequest(raw: unknown, selfHosts: readonly string[] = 
 	if (repo.baseCommit !== "" && !COMMIT_PATTERN.test(repo.baseCommit)) {
 		throw bad("repo.baseCommit must be empty or a 40 or 64 character lowercase hex commit id");
 	}
+	// A shorter id could still resolve in a SHA-256 cache, as an abbreviation.
+	if (repo.baseCommit !== "" && repo.baseCommit.length !== repo.handoffCommit.length) {
+		throw bad("repo.baseCommit and repo.handoffCommit must be ids of the same length");
+	}
 	for (const [field, value] of [
 		["repo.name", repo.name],
 		["repo.baseRef", repo.baseRef],

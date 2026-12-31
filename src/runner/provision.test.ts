@@ -431,8 +431,8 @@ describe("provisionVm", () => {
 				asked,
 				released: () => released,
 				git: {
-					composeSource: async (id, remote) => {
-						asked.push([id, remote]);
+					composeSource: async (id, remote, commit) => {
+						asked.push([id, remote, commit]);
 						return { path, release: async () => void released++ };
 					},
 				},
@@ -444,7 +444,7 @@ describe("provisionVm", () => {
 			const { sandbox, written } = fakeSandbox({});
 			const { git, asked, released } = await composing();
 			await provisionVm(sandbox, { ...input(thread, []), git });
-			expect(asked).toEqual([[ID, "https://git.example.com/a/b.git"]]);
+			expect(asked).toEqual([[ID, "https://git.example.com/a/b.git", thread.repo.handoffCommit]]);
 			expect(written.get(BUNDLE)).toBe("full history bundle");
 			expect(released()).toBe(1);
 		});

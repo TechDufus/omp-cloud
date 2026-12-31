@@ -96,6 +96,7 @@ async function inspecting<T>(deps: InspectDeps, thread: Thread, read: (inspectio
 					threadId: thread.id,
 					remoteURL: thread.repo.remoteURL,
 					baseCommit: thread.repo.baseCommit,
+					handoffCommit: thread.repo.handoffCommit,
 					sourceBundle: source === null ? null : store.blobPath(thread.id, "source.bundle"),
 					resultBundle: result === null ? null : store.blobPath(thread.id, "result.bundle"),
 					resultBranch: `omp-cloud/${thread.id}`,
