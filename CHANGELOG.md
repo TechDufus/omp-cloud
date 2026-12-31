@@ -11,6 +11,7 @@ Repositories that use git's SHA-256 object format can be handed off.
 ### Fixed
 
 - **Handing off a SHA-256 repository.** A thread of a repository made with `git init --object-format=sha256` failed with `could not prepare the VM` before its first turn. The VM, cached environments, diffs, signing and pushes now follow the repository's own object format.
+- **`omp-cloud uninstall --purge` keeps vibemon when a system unit would not stop.** When `systemctl disable --now` failed, the purge still deleted `/opt/vmon`, `/var/lib/vmon`, `/etc/vmon`, `/etc/omp-cloud` and the user `omp-cloud-vmm` under a vibemon that could still be running, and left its units, helper and sudoers rule installed. The purge now runs only after the units, the helper and linger were removed; otherwise it reports what it kept, and you run `omp-cloud uninstall --purge` again once the failed step is fixed.
 - **`/cloud unwatch` and session shutdown cancel in-flight watches and restores.** Running `/cloud unwatch` while a `/cloud watch` lookup or detail fetch is in flight, or shutting down omp while a session restore is listing threads, no longer opens a late event stream or registers cloud agents after teardown.
 
 ## 0.10.0 (2026-12-12)
