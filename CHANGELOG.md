@@ -6,6 +6,12 @@ Each section opens with a one- or two-sentence summary, then groups its entries 
 
 ## Unreleased
 
+Repositories that use git's SHA-256 object format can be handed off.
+
+### Fixed
+
+- **Handing off a SHA-256 repository.** A thread of a repository made with `git init --object-format=sha256` failed with `could not prepare the VM` before its first turn. The VM, diffs, signing and pushes now use the repository's own object format.
+
 ## 0.10.0 (2026-12-12)
 
 Editors that host Agent Client Protocol agents can run cloud agents: `omp-cloud acp` makes each editor session a cloud thread, and the event stream can carry a reply as it is written. This is Service API 7.

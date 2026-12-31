@@ -10,6 +10,7 @@ import type { Store } from "../store";
 import type { EnvironmentRow, Thread, ThreadSetup } from "../store/types";
 import type { Vmon } from "../vmon";
 import { ExecError, sandboxExec, shellQuote } from "./exec";
+import { objectFormatOf } from "../git/object-format";
 import { uploadBlob, uploadComposedSource } from "./provision";
 import { VM_WORKSPACE } from "./vm-layout";
 
@@ -208,7 +209,7 @@ async function runSetup(deps: EnvironmentDeps, sandbox: Sandbox, input: PrepareI
 		} else {
 			await uploadComposedSource(sandbox, { thread, git: deps.git }, bundle);
 		}
-		await exec(`git init -q ${ws}`);
+		await exec(`git init -q --object-format=${objectFormatOf(thread.repo.handoffCommit)} ${ws}`);
 		await exec(`git -C ${ws} fetch -q ${q(bundle)} +${HANDOFF_REF}:${HANDOFF_REF}`);
 		await exec(`git -C ${ws} checkout -q -f --detach ${HANDOFF_REF}`);
 	} finally {

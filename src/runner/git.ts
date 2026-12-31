@@ -1,3 +1,4 @@
+import { objectFormatOf } from "../git/object-format";
 import { type Exec, ExecError, shellQuote } from "./exec";
 
 const HANDOFF_REF = "refs/omp-cloud/handoff";
@@ -24,7 +25,7 @@ export async function restoreRepo(
 	},
 ): Promise<void> {
 	const ws = shellQuote(input.workspace);
-	await exec(`git init -q ${ws}`);
+	await exec(`git init -q --object-format=${objectFormatOf(input.handoffCommit)} ${ws}`);
 	await exec(`git -C ${ws} fetch -q ${shellQuote(input.bundlePath)} +${HANDOFF_REF}:${HANDOFF_REF}`);
 	const got = (await exec(`git -C ${ws} rev-parse --verify ${HANDOFF_REF}^{commit}`)).trim();
 	if (got !== input.handoffCommit) {

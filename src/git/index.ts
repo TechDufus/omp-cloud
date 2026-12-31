@@ -15,6 +15,7 @@ import { shellQuote } from "../runner/exec";
 import { scrub, writeCredentialHelper } from "./credential";
 import { globMatch } from "./glob";
 import { InspectError, Inspection } from "./inspect";
+import { objectFormatOf } from "./object-format";
 import { normalizeRemote, remoteHostOf } from "./remote";
 import { SecretError, SecretRefs } from "./secret";
 import { rewriteSigned, type RawGit } from "./sign";
@@ -49,6 +50,7 @@ export interface InspectSource {
 	threadId: string;
 	remoteURL: string;
 	baseCommit: string;
+	handoffCommit: string;
 	/** The path of `source.bundle`; null when the thread has none. Needed by full-history threads. */
 	sourceBundle: string | null;
 	/** The path of `result.bundle`; null when no turn stored one. */
@@ -263,9 +265,9 @@ export class GitService {
 	async prepare(threadId: string, repo: RepoRef, sourcePath: string | null): Promise<void> {
 		const url = this.normalize(repo.remoteURL);
 		if (!this.canFetch(url)) throw new GitError("base", `the service has no git credentials for ${remoteHostOf(repo.remoteURL) || repo.remoteURL}`);
-		const cache = this.#cachePath(url);
+		const cache = this.#cachePath(url, repo.handoffCommit);
 		await this.#locked(cache, async () => {
-			await this.#ensureCache(cache);
+			await this.#ensureCache(cache, repo.handoffCommit);
 			try {
 				await this.#fetchBase(cache, url, repo);
 			} catch (error) {
@@ -296,8 +298,8 @@ export class GitService {
 	 * A bundle holding the whole history up to the thread's handoff commit as `refs/omp-cloud/handoff`: what the VM
 	 * restores its repository from. The caller releases it. Throws `Error` when the cache does not hold the thread.
 	 */
-	async composeSource(threadId: string, remoteURL: string): Promise<ComposedSource> {
-		const cache = this.#cachePath(this.normalize(remoteURL));
+	async composeSource(threadId: string, remoteURL: string, handoffCommit: string): Promise<ComposedSource> {
+		const cache = this.#cachePath(this.normalize(remoteURL), handoffCommit);
 		const dir = await mkdtemp(join(this.#tmpDir, "compose-"));
 		const path = join(dir, "source.bundle");
 		try {
@@ -307,7 +309,7 @@ export class GitService {
 				if (found === null || found.code !== 0) throw new Error(`the git cache holds no handoff of thread ${threadId}`);
 				// A scratch repository that borrows the cache's objects names the commit as the ref the VM fetches.
 				const scratch = join(dir, "scratch.git");
-				await this.#ok(["init", "--bare", "--quiet", scratch], { timeoutMs: LOCAL_TIMEOUT_MS });
+				await this.#initBare(scratch, handoffCommit);
 				await writeFile(join(scratch, "objects", "info", "alternates"), `${join(cache, "objects")}\n`);
 				await this.#ok(["update-ref", HANDOFF_REF, found.stdout.trim()], { cwd: scratch, timeoutMs: LOCAL_TIMEOUT_MS });
 				await this.#ok(["bundle", "create", "--quiet", path, HANDOFF_REF], { cwd: scratch, timeoutMs: LOCAL_TIMEOUT_MS });
@@ -353,7 +355,7 @@ export class GitService {
 		const home = join(dir, "home");
 		const local = { cwd: repo, timeoutMs: LOCAL_TIMEOUT_MS };
 		const inspect = async (): Promise<T> => {
-			await this.#ok(["init", "--bare", "--quiet", repo], { timeoutMs: LOCAL_TIMEOUT_MS });
+			await this.#initBare(repo, source.handoffCommit);
 			await mkdir(home);
 			await this.#loadBase(source, repo, local);
 			if (source.resultBundle !== null) {
@@ -363,7 +365,7 @@ export class GitService {
 			return read(new Inspection(this.#git, repo, home));
 		};
 		try {
-			return source.baseCommit === "" ? await inspect() : await this.#locked(this.#cachePath(this.normalize(source.remoteURL)), inspect);
+			return source.baseCommit === "" ? await inspect() : await this.#locked(this.#cachePath(this.normalize(source.remoteURL), source.handoffCommit), inspect);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}
@@ -386,8 +388,8 @@ export class GitService {
 			return done.stdout;
 		};
 		const sign = async (): Promise<SignedResult | null> => {
-			await this.#ok(["init", "--bare", "--quiet", repo], { timeoutMs: LOCAL_TIMEOUT_MS });
-			const source: InspectSource = { threadId, remoteURL: input.remoteURL, baseCommit: input.baseCommit, sourceBundle: input.sourceBundle, resultBundle: input.resultBundle, resultBranch: input.branch };
+			await this.#initBare(repo, input.handoffCommit);
+			const source: InspectSource = { threadId, remoteURL: input.remoteURL, baseCommit: input.baseCommit, handoffCommit: input.handoffCommit, sourceBundle: input.sourceBundle, resultBundle: input.resultBundle, resultBranch: input.branch };
 			await this.#loadBase(source, repo, local);
 			const ref = `refs/heads/${input.branch}`;
 			const fetched = await this.#run(["fetch", "--quiet", "--no-tags", resolve(input.resultBundle), `+${ref}:${ref}`], local);
@@ -406,7 +408,7 @@ export class GitService {
 			return { bundlePath, head: signed.head, rewritten: signed.rewritten, dispose: () => rm(dir, { recursive: true, force: true }) };
 		};
 		try {
-			const result = input.baseCommit === "" ? await sign() : await this.#locked(this.#cachePath(this.normalize(input.remoteURL)), sign);
+			const result = input.baseCommit === "" ? await sign() : await this.#locked(this.#cachePath(this.normalize(input.remoteURL), input.handoffCommit), sign);
 			if (result === null) await rm(dir, { recursive: true, force: true });
 			return result;
 		} catch (error) {
@@ -425,8 +427,8 @@ export class GitService {
 		const repo = join(dir, "repo.git");
 		const local = { cwd: repo, timeoutMs: LOCAL_TIMEOUT_MS };
 		const hash = async (): Promise<Record<string, string | null>> => {
-			await this.#ok(["init", "--bare", "--quiet", repo], { timeoutMs: LOCAL_TIMEOUT_MS });
-			const source: InspectSource = { threadId: input.threadId, remoteURL: input.remoteURL, baseCommit: input.baseCommit, sourceBundle: input.sourceBundle, resultBundle: null, resultBranch: "" };
+			await this.#initBare(repo, input.commit);
+			const source: InspectSource = { threadId: input.threadId, remoteURL: input.remoteURL, baseCommit: input.baseCommit, handoffCommit: input.commit, sourceBundle: input.sourceBundle, resultBundle: null, resultBranch: "" };
 			await this.#loadBase(source, repo, local);
 			const hashes: Record<string, string | null> = {};
 			for (const path of input.paths) {
@@ -436,7 +438,7 @@ export class GitService {
 			return hashes;
 		};
 		try {
-			return input.baseCommit === "" ? await hash() : await this.#locked(this.#cachePath(this.normalize(input.remoteURL)), hash);
+			return input.baseCommit === "" ? await hash() : await this.#locked(this.#cachePath(this.normalize(input.remoteURL), input.commit), hash);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}
@@ -450,7 +452,7 @@ export class GitService {
 			if (fetched.code !== 0) throw new InspectError("base", `the thread's source bundle is unusable: ${reasonOf(fetched.stderr)}`);
 			return;
 		}
-		const cache = this.#cachePath(this.normalize(source.remoteURL));
+		const cache = this.#cachePath(this.normalize(source.remoteURL), source.handoffCommit);
 		const found = (await Bun.file(join(cache, "HEAD")).exists())
 			? await this.#run(["rev-parse", "--verify", "--quiet", `${threadRef(source.threadId)}^{commit}`], { cwd: cache, timeoutMs: LOCAL_TIMEOUT_MS })
 			: null;
@@ -477,10 +479,10 @@ export class GitService {
 		if (refusal !== null) return { pushed: false, error: refusal, defaultBranch: "" };
 		const url = this.normalize(input.remoteURL);
 		const { target } = input;
-		const cache = this.#cachePath(url);
+		const cache = this.#cachePath(url, input.head);
 		try {
 			return await this.#locked(cache, async (): Promise<PushOutcome> => {
-				await this.#ensureCache(cache);
+				await this.#ensureCache(cache, input.head);
 				const local = { cwd: cache, timeoutMs: LOCAL_TIMEOUT_MS };
 				const remote = { cwd: cache, remote: url, timeoutMs: this.#pushTimeoutMs };
 				const valid = await this.#run(["check-ref-format", `refs/heads/${target}`], local);
@@ -527,14 +529,23 @@ export class GitService {
 		}
 	}
 
-	/** `<dataDir>/git/cache/<sha256 of the normalized remote>.git` */
-	#cachePath(url: string): string {
-		return join(this.#cacheDir, `${new Bun.CryptoHasher("sha256").update(url).digest("hex")}.git`);
+	/**
+	 * `<dataDir>/git/cache/<sha256 of the normalized remote>.git`, or `….sha256.git` when `commit`, a full object name of the
+	 * remote's history, is a SHA-256 one: a cache holds one object format, and an older service made SHA-1 caches for such remotes.
+	 */
+	#cachePath(url: string, commit: string): string {
+		const suffix = objectFormatOf(commit) === "sha256" ? ".sha256.git" : ".git";
+		return join(this.#cacheDir, `${new Bun.CryptoHasher("sha256").update(url).digest("hex")}${suffix}`);
 	}
 
-	async #ensureCache(cache: string): Promise<void> {
+	async #ensureCache(cache: string, commit: string): Promise<void> {
 		if (await Bun.file(join(cache, "HEAD")).exists()) return;
-		await this.#ok(["init", "--bare", "--quiet", cache], { timeoutMs: LOCAL_TIMEOUT_MS });
+		await this.#initBare(cache, commit);
+	}
+
+	/** Creates a bare repository of the object format that `commit`, a full object name, belongs to. */
+	async #initBare(path: string, commit: string): Promise<void> {
+		await this.#ok(["init", "--bare", "--quiet", `--object-format=${objectFormatOf(commit)}`, path], { timeoutMs: LOCAL_TIMEOUT_MS });
 	}
 
 	/** Runs `fn` after every earlier operation on the same cache finished. */

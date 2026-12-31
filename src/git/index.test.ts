@@ -154,7 +154,7 @@ describe("prepare and composeSource over authenticated http", () => {
 		const source = await bundleOf(c1, base);
 
 		await service.prepare(ID, repoOf(c1), source);
-		const composed = await service.composeSource(ID, server.url("app"));
+		const composed = await service.composeSource(ID, server.url("app"), base);
 		try {
 			expect(await git(work, "bundle", "list-heads", composed.path)).toBe(`${c1} refs/omp-cloud/handoff`);
 			const fresh = await mkdtemp(join(root, "fresh-"));
@@ -173,7 +173,7 @@ describe("prepare and composeSource over authenticated http", () => {
 	test("a handoff at the base needs no source", async () => {
 		const service = await open();
 		await service.prepare(ID, repoOf(base), null);
-		const composed = await service.composeSource(ID, server.url("app"));
+		const composed = await service.composeSource(ID, server.url("app"), base);
 		try {
 			expect(await git(work, "bundle", "list-heads", composed.path)).toBe(`${base} refs/omp-cloud/handoff`);
 		} finally {
@@ -214,7 +214,7 @@ describe("prepare and composeSource over authenticated http", () => {
 		const service = await open();
 		await Promise.all([service.prepare(ID, repoOf(base), null), service.prepare(OTHER_ID, repoOf(base), null)]);
 		for (const id of [ID, OTHER_ID]) {
-			const composed = await service.composeSource(id, server.url("app"));
+			const composed = await service.composeSource(id, server.url("app"), base);
 			await composed.release();
 		}
 	});
@@ -224,8 +224,8 @@ describe("prepare and composeSource over authenticated http", () => {
 		await service.prepare(ID, repoOf(base), null);
 		await service.prepare(OTHER_ID, repoOf(base), null);
 		await service.forget(ID);
-		await expect(service.composeSource(ID, server.url("app"))).rejects.toThrow(`holds no handoff of thread ${ID}`);
-		const composed = await service.composeSource(OTHER_ID, server.url("app"));
+		await expect(service.composeSource(ID, server.url("app"), base)).rejects.toThrow(`holds no handoff of thread ${ID}`);
+		const composed = await service.composeSource(OTHER_ID, server.url("app"), base);
 		await composed.release();
 		await service.forget("cccccccccccc");
 	});
@@ -236,7 +236,7 @@ describe("prepare and composeSource over authenticated http", () => {
 
 	test("the compose scratch space is removed when composing fails", async () => {
 		const service = await open();
-		await expect(service.composeSource(ID, server.url("app"))).rejects.toThrow();
+		await expect(service.composeSource(ID, server.url("app"), base)).rejects.toThrow();
 		expect(await readdir(join(dataDir, "git", "tmp"))).toEqual([]);
 	});
 });
@@ -334,7 +334,7 @@ describe("the token", () => {
 		const service = await open({ gitBinary: wrapper });
 		const c1 = await commit(work, "c.txt", "three\n");
 		await service.prepare(ID, repoOf(c1), await bundleOf(c1, base));
-		const composed = await service.composeSource(ID, server.url("app"));
+		const composed = await service.composeSource(ID, server.url("app"), base);
 		await composed.release();
 
 		const calls = await readFile(log, "utf8");

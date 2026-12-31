@@ -221,7 +221,7 @@ describe("prepareEnvironment", () => {
 		expect(f.created).toEqual([{ from: TEMPLATE, metadata: { app: "omp-cloud-env", service: store.serviceId(), key: prepared?.key ?? "" } }]);
 		// The repository first, then the script, then the snapshot; the sandbox is gone either way.
 		const at = (part: string) => f.commands.findIndex(command => command.includes(part));
-		expect(at("git init -q '/home/user/work'")).toBeGreaterThanOrEqual(0);
+		expect(at("git init -q --object-format=sha1 '/home/user/work'")).toBeGreaterThanOrEqual(0);
 		expect(at("checkout -q -f --detach refs/omp-cloud/handoff")).toBeGreaterThan(at("fetch -q"));
 		expect(at("exec bash ")).toBeGreaterThan(at("checkout -q -f --detach"));
 		expect(f.commands.at(-1)).toBe("rm -f '/tmp/omp-cloud-setup.env' '/tmp/omp-cloud-setup.sh'");
