@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CardDetails } from "../src/cards";
@@ -47,7 +47,8 @@ function reset(): void {
 
 let server: Bun.Server<undefined>;
 
-beforeAll(() => {
+beforeEach(() => {
+	reset();
 	server = Bun.serve({
 		port: 0,
 		idleTimeout: 0,
@@ -57,9 +58,15 @@ beforeAll(() => {
 			if (req.method === "GET" && p === "/api/v1/threads") return Response.json({ threads: state.listed });
 			if (req.method === "GET" && p === T) return state.gone ? Response.json({ error: "no such thread" }, { status: 404 }) : Response.json(state.detail);
 			if (req.method === "GET" && p === `${T}/events`) {
+				let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
 				const body = new ReadableStream<Uint8Array>({
-					start: c => void (state.stream = c),
-					cancel: () => void (state.stream = undefined),
+					start: c => {
+						ctrl = c;
+						state.stream = c;
+					},
+					cancel: () => {
+						if (state.stream === ctrl) state.stream = undefined;
+					},
 				});
 				return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 			}
@@ -72,10 +79,6 @@ beforeAll(() => {
 	});
 });
 
-afterAll(() => server.stop(true));
-
-beforeEach(reset);
-
 const live: { cloud: Cloud; host: FakeHost }[] = [];
 let manager: AsyncJobManager | undefined;
 
@@ -84,6 +87,7 @@ afterEach(async () => {
 		await cloud.handle("unwatch", host.host as never);
 		cloud.shutdown();
 	}
+	await server.stop(true);
 	AsyncJobManager.setInstance(undefined);
 	await manager?.dispose({ timeoutMs: 100 });
 	manager = undefined;

@@ -134,6 +134,7 @@ describe("readCapacity against a fake vibemon", () => {
 		dir = await mkdtemp(join(tmpdir(), "omp-cloud-capacity-"));
 		await writeFile(join(dir, "vmon-admin.token"), `${TOKEN}\n`, { mode: 0o600 });
 		await writeFile(join(dir, "empty.token"), "\n");
+		await writeFile(join(dir, "wrong.token"), "not-the-token");
 		server = Bun.serve({
 			port: 0,
 			hostname: "127.0.0.1",
@@ -178,7 +179,6 @@ describe("readCapacity against a fake vibemon", () => {
 	});
 
 	test("a 401 names the file and never the token", async () => {
-		await writeFile(join(dir, "wrong.token"), "not-the-token");
 		const file = join(dir, "wrong.token");
 		const capacity = await readCapacity(configWith({ adminTokenFile: file }), "owner");
 		expect(capacity).toMatchObject({ available: false, problem: `vibemon refused the admin token in ${file}`, fix: "omp-cloud setup" });

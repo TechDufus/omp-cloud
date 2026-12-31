@@ -21,7 +21,7 @@ beforeAll(async () => {
 	cert = await makeCert("service");
 });
 afterEach(async () => {
-	for (const c of clouds.splice(0)) c.stopForwarder();
+	for (const c of clouds.splice(0)) c.shutdown();
 	stopFakeServers();
 	for (const s of plain.splice(0)) s.stop(true);
 	opened.length = 0;

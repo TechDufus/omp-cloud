@@ -323,23 +323,32 @@ describe("follow: stopping and options", () => {
 	});
 
 	test("stop() during the reconnect delay prevents the next connection", async () => {
+		const clock = new ManualClock();
 		const { source, calls } = script([new Error("reset")], [event(1)]);
-		const r = run(source, { backoffMs: () => 200 });
-		await until(() => calls.length === 1);
-		await Bun.sleep(10);
+		const r = run(source, { clock, backoffMs: () => 200 });
+		await until(() => calls.length === 1 && clock.slept.length === 1);
 		r.follower.stop();
-		await Bun.sleep(250);
+		await clock.advance(500);
 		expect(calls).toHaveLength(1);
 		expect(r.events).toEqual([]);
 		expect(r.giveUps).toEqual([]);
 	});
 
 	test("a failure after stop() is not reported as a give-up", async () => {
-		const { source, calls } = script([20, cloudErrorFromStatus(404, "gone")]);
+		const gate = Promise.withResolvers<void>();
+		const calls: EventStreamOptions[] = [];
+		const source: EventSource = (_id, opts) => {
+			calls.push(opts);
+			return (async function* () {
+				await gate.promise;
+				throw cloudErrorFromStatus(404, "gone");
+			})();
+		};
 		const r = run(source);
 		await until(() => calls.length === 1);
 		r.follower.stop();
-		await Bun.sleep(50);
+		gate.resolve();
+		await Bun.sleep(10);
 		expect(r.giveUps).toEqual([]);
 	});
 
@@ -574,8 +583,9 @@ describe("the SSE stream over HTTP", () => {
 	});
 
 	test("keepalive comments reset the idle timer", async () => {
-		const { client } = serve({ steps: [": connected\n\n", 60, ": keepalive\n\n", 60, ": keepalive\n\n", 60, message(1)] });
-		const events = await collect(client.events("k3x9fa2m7q1z", { idleMs: 100 }));
+		// Total elapsed (240 ms) exceeds idleMs (200 ms), while each gap (60 ms) leaves a wide margin against CI scheduling jitter.
+		const { client } = serve({ steps: [": connected\n\n", 60, ": keepalive\n\n", 60, ": keepalive\n\n", 60, ": keepalive\n\n", 60, message(1)] });
+		const events = await collect(client.events("k3x9fa2m7q1z", { idleMs: 200 }));
 		expect(events.map(e => e.seq)).toEqual([1]);
 	});
 

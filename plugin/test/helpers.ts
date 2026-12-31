@@ -1,7 +1,10 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { LIVE_AGENTS } from "../src/agent-node";
+import { AGENT_IDS, QUESTIONS } from "../src/cards";
 import type { ClientTuning } from "../src/api";
 import type { Env } from "../src/config";
 import { syncConversation, type SyncInput, type SyncOutcome } from "../src/session-sync";
@@ -76,6 +79,10 @@ export async function isolateOmp(): Promise<{ root: string; configRoot: string; 
 }
 
 export async function cleanup(): Promise<void> {
+	LIVE_AGENTS.clear();
+	QUESTIONS.clear();
+	AGENT_IDS.clear();
+	AgentRegistry.resetGlobalForTests();
 	if (isolated) {
 		restoreEnv(isolated.env);
 		setAgentDir(isolated.agentDir);

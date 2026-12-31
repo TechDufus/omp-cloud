@@ -61,8 +61,9 @@ describe("questions in the watcher", () => {
 		expect(lastLines(f)).toEqual([`☁ k3x9fa · do it · asks: question 1? · /cloud answer k3x9fa`]);
 
 		// Still waiting on the same question: lifecycle events refetch but announce nothing new.
+		const statuses = f.status.length;
 		feed.push(ID, event(1, { kind: "question_asked" }), event(2, { kind: "turn_started" }));
-		await until(() => fetched() === 3);
+		await until(() => fetched() === 3 && f.status.length >= statuses + 2);
 		await until(() => feed.of(ID)[0]?.queue.length === 0);
 		expect(sink.questions).toHaveLength(1);
 		expect(f.notes).toHaveLength(1);

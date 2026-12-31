@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { cfgAskNotify, cfgCompletionNotify, cfgErrorNotify, cfgTerminalProgramStatus } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { isTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { notifyTerminal, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
+import { LIVE_AGENTS } from "./agent-node";
 import { answerSummary, answerThread, AutoAsker, askUser, parseAnswerText, pendingQuestions, usesNativeDialog } from "./answer";
 import { CloudClient, quickTuning, type ClientTuning } from "./api";
 import { CloudError, cloudErrorText } from "./errors";
@@ -13,7 +14,7 @@ import { openPath } from "@oh-my-pi/pi-coding-agent/utils/open";
 import { copyToClipboard } from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { fullAccess } from "./access";
 import { readCapacity } from "./capacity";
-import { dashboardCard, DETAILS_REPLY_MAX, inventoryCard, loginCard, noticeCard, previewCard, QUESTIONS, updateCard, type CardAct, type CardActions, type NoticeCard, type NoticeFact, type NoticeTable } from "./cards";
+import { AGENT_IDS, dashboardCard, DETAILS_REPLY_MAX, inventoryCard, loginCard, noticeCard, previewCard, QUESTIONS, updateCard, type CardAct, type CardActions, type NoticeCard, type NoticeFact, type NoticeTable } from "./cards";
 import { cloudLines, knownClouds, readConfig, resolveConnection, setDefaultCloud, tilde, type CloudConfig, type CloudsView, type Connection, type ConnectionSource, type DeliverMode, type Env } from "./config";
 import { CLOUD_SOURCES, completions, parseCommand, shortName, USAGE_CONNECT, USAGE_LOGIN, verbHelp, type Command, type Completion } from "./commands";
 import { runConnect, type ConnectOutcome } from "./connect";
@@ -372,11 +373,15 @@ export class Cloud implements CardActions, ToolCloud {
 
 	/** The session is ending: the terminal keeps no record this plugin wrote, and nothing listens any more. */
 	shutdown(): void {
+		this.#watcher?.unwatch();
 		this.#programStatus.dispose();
 		this.#updates.stop();
 		this.#autoAsk.close();
 		this.#agents.dispose();
-		this.stopPreviews();
+		this.stopForwarder();
+		LIVE_AGENTS.clear();
+		QUESTIONS.clear();
+		AGENT_IDS.clear();
 	}
 
 	/** Synchronous completion from the in-memory thread cache; never touches the network. */

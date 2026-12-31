@@ -183,6 +183,68 @@ describe("Watcher", () => {
 		expect(f.status.at(-1)).toBeUndefined();
 	});
 
+	test("unwatch while watch is fetching aborts the fetch and starts no follower", async () => {
+		const gate = Promise.withResolvers<ThreadDetail>();
+		let seenSignal: AbortSignal | undefined;
+		const { f, feed, w } = make(working(), undefined, {
+			thread: (_id, opts) => {
+				seenSignal = opts?.signal;
+				return gate.promise;
+			},
+		});
+		const pending = w.watch(ID);
+		w.unwatch();
+		expect(seenSignal?.aborted).toBe(true);
+		gate.resolve(working());
+		expect(await pending).toBeNull();
+		expect(w.watching).toEqual([]);
+		expect(feed.connections).toEqual([]);
+		expect(f.status.at(-1)).toBeUndefined();
+	});
+
+	test("forget while watch is fetching aborts it and does not resurrect the thread", async () => {
+		const gate = Promise.withResolvers<ThreadDetail>();
+		let seenSignal: AbortSignal | undefined;
+		const { feed, w } = make(working(), undefined, {
+			thread: (_id, opts) => {
+				seenSignal = opts?.signal;
+				return gate.promise;
+			},
+		});
+		const pending = w.watch(ID);
+		w.forget(ID);
+		expect(seenSignal?.aborted).toBe(true);
+		gate.resolve(working());
+		expect(await pending).toBeNull();
+		expect(w.watching).toEqual([]);
+		expect(feed.connections).toEqual([]);
+	});
+
+	test("an earlier watch resolving after a newer one does not replace the newer follower", async () => {
+		const first = Promise.withResolvers<ThreadDetail>();
+		const second = Promise.withResolvers<ThreadDetail>();
+		const signals: (AbortSignal | undefined)[] = [];
+		const { feed, w } = make(working(), undefined, {
+			thread: (_id, opts) => {
+				signals.push(opts?.signal);
+				return signals.length === 1 ? first.promise : second.promise;
+			},
+		});
+		const p1 = w.watch(ID);
+		const p2 = w.watch(ID);
+		expect(signals[0]?.aborted).toBe(true);
+		expect(signals[1]?.aborted).toBe(false);
+		second.resolve(working());
+		await p2;
+		expect(feed.of(ID)).toHaveLength(1);
+		const newer = feed.open(ID);
+		first.resolve(working());
+		expect(await p1).toBeNull();
+		expect(feed.of(ID)).toHaveLength(1);
+		expect(feed.open(ID)).toBe(newer);
+		w.unwatch();
+	});
+
 	test("a dropped stream is resumed with Last-Event-ID and the watch goes on", async () => {
 		const { f, feed, w, set } = make(working());
 		await w.watch(ID);

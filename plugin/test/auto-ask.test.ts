@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AnswerBody, HostUi } from "../src/types";
 import { Cloud } from "../src/verbs";
@@ -20,8 +20,6 @@ const state = {
 	detail: detail(),
 	stream: undefined as ReadableStreamDefaultController<Uint8Array> | undefined,
 	posted: [] as { path: string; body: AnswerBody }[],
-	/** How many times the thread was fetched: a refresh the watcher has made. */
-	fetched: 0,
 };
 
 const working = () => detail({ id: ID, name: "Fix greeting bug", title: "Add Greet", phase: "working", turns: [turn(1, { state: "running" })] });
@@ -36,8 +34,12 @@ const asking = (over: Partial<Parameters<typeof question>[0]> = {}) =>
 	});
 
 let server: Bun.Server<undefined>;
+const live: { cloud: Cloud; host: FakeHost }[] = [];
 
-beforeAll(() => {
+beforeEach(() => {
+	state.detail = working();
+	state.stream = undefined;
+	state.posted = [];
 	server = Bun.serve({
 		port: 0,
 		idleTimeout: 0,
@@ -45,14 +47,17 @@ beforeAll(() => {
 			const p = new URL(req.url).pathname;
 			const T = `/api/v1/threads/${ID}`;
 			if (req.method === "GET" && p === "/api/v1/threads") return Response.json({ threads: [summary({ id: ID, name: "Fix greeting bug", title: "Add Greet" })] });
-			if (req.method === "GET" && p === T) {
-				state.fetched++;
-				return Response.json(state.detail);
-			}
+			if (req.method === "GET" && p === T) return Response.json(state.detail);
 			if (req.method === "GET" && p === `${T}/events`) {
+				let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
 				const body = new ReadableStream<Uint8Array>({
-					start: c => void (state.stream = c),
-					cancel: () => void (state.stream = undefined),
+					start: c => {
+						ctrl = c;
+						state.stream = c;
+					},
+					cancel: () => {
+						if (state.stream === ctrl) state.stream = undefined;
+					},
 				});
 				return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 			}
@@ -67,22 +72,12 @@ beforeAll(() => {
 	});
 });
 
-afterAll(() => server.stop(true));
-
-beforeEach(() => {
-	state.detail = working();
-	state.stream = undefined;
-	state.posted = [];
-	state.fetched = 0;
-});
-
-const live: { cloud: Cloud; host: FakeHost }[] = [];
-
 afterEach(async () => {
 	for (const { cloud, host } of live.splice(0)) {
 		await cloud.handle("unwatch", host.host as never);
 		cloud.shutdown();
 	}
+	await server.stop(true);
 });
 
 type Dialog = NonNullable<HostUi["askDialog"]>;
@@ -133,12 +128,18 @@ describe("a question of a followed thread", () => {
 		state.detail = asking();
 		await push("question_asked", 1);
 		await until(() => opened === 1);
-		// The question stays reachable: the watcher's toast names /cloud answer.
+		// The question stays reachable: the watcher's toast and the dismissal notice both name /cloud answer.
 		await until(() => r.host.notes.some(n => n[0].includes("asks: Which database?") && n[0].includes("/cloud answer")));
-		const before = state.fetched;
-		await push("question_asked", 2);
-		await push("turn_started", 3);
-		await until(() => state.fetched >= before + 2);
+		await until(() => r.host.notes.some(n => n[0].includes("still waits for an answer")));
+		// Push one event at a time and wait for the watcher's own `setStatus` at the end of `#apply`, so events never coalesce.
+		for (const [kind, seq] of [
+			["question_asked", 2],
+			["turn_started", 3],
+		] as const) {
+			const statuses = r.host.status.length;
+			await push(kind, seq);
+			await until(() => r.host.status.length > statuses);
+		}
 		expect(opened).toBe(1);
 		// The dismissal is said once: the quiet notice that names the command, however often the question is announced again.
 		const hints = r.host.notes.filter(n => n[0].includes("still waits for an answer"));
