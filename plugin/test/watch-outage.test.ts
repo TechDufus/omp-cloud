@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { LIVE_AGENTS } from "../src/agent-node";
 import { CloudJobs, STALE_STAGE } from "../src/cloud-jobs";
 import { Deliverer } from "../src/deliver";
 import { cloudErrorFromStatus } from "../src/errors";
@@ -40,6 +41,7 @@ let manager: AsyncJobManager | undefined;
 afterEach(async () => {
 	await manager?.dispose({ timeoutMs: 100 });
 	manager = undefined;
+	LIVE_AGENTS.clear();
 });
 
 /** A watcher over `threads`, the way the extension builds one: real job manager, a deliverer as the sink, a clock the test moves. */

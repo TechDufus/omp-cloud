@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { CardAct } from "../src/cards";
 import type { AnswerBody, ThreadDetail, ThreadSummary } from "../src/types";
 import { Cloud } from "../src/verbs";
@@ -38,8 +38,10 @@ function reset(): void {
 }
 
 let server: Bun.Server<undefined>;
+const live: { cloud: Cloud; host: FakeHost }[] = [];
 
-beforeAll(() => {
+beforeEach(() => {
+	reset();
 	server = Bun.serve({
 		port: 0,
 		idleTimeout: 0,
@@ -52,9 +54,15 @@ beforeAll(() => {
 			if (req.method === "GET" && p === "/api/v1/threads") return Response.json({ threads: state.listed });
 			if (req.method === "GET" && p === T) return state.gone ? Response.json({ error: "no such thread" }, { status: 404 }) : Response.json(state.detail);
 			if (req.method === "GET" && p === `${T}/events`) {
+				let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
 				const body = new ReadableStream<Uint8Array>({
-					start: c => void (state.stream = c),
-					cancel: () => void (state.stream = undefined),
+					start: c => {
+						ctrl = c;
+						state.stream = c;
+					},
+					cancel: () => {
+						if (state.stream === ctrl) state.stream = undefined;
+					},
 				});
 				return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 			}
@@ -78,18 +86,13 @@ beforeAll(() => {
 	});
 });
 
-afterAll(() => server.stop(true));
-
-beforeEach(reset);
-
-const live: { cloud: Cloud; host: FakeHost }[] = [];
-
 afterEach(async () => {
 	for (const { cloud, host } of live.splice(0)) {
 		await cloud.handle("unwatch", host.host as never);
 		// Its agents live in omp's process-wide registry: a later test file must not find their ids taken.
 		cloud.shutdown();
 	}
+	await server.stop(true);
 });
 
 interface Rig {
@@ -372,6 +375,7 @@ describe("failures are notifications, never throws", () => {
 		const env = await cloudEnv("url: http://127.0.0.1:9\ntoken: tok\n");
 		const host = fakeHost({ cwd: await tmp("omp-cloud-cwd-"), input: async () => "x" });
 		const cloud = new Cloud(fakePi().pi, "/own", env, undefined, undefined, undefined, FAST_RETRY);
+		live.push({ cloud, host });
 		cloud.rebind(host.host);
 		cloud.run(ID, { kind: "stop" });
 		await until(() => host.notes.length === 1);

@@ -126,7 +126,12 @@ const NOW = Date.parse("2026-10-19T10:00:00Z");
 const NO_ACTIONS: CardActions = { run() {} };
 
 /** pi-tui's host flag that a Tern terminal draws the nodes: off (a plain terminal) unless a test turns it on. */
-afterEach(() => setNativeRenderingForTest(false));
+afterEach(() => {
+	setNativeRenderingForTest(false);
+	LIVE_AGENTS.clear();
+	QUESTIONS.clear();
+	AGENT_IDS.clear();
+});
 
 const kids = (t: Tree | undefined): Tree[] => t?.c ?? [];
 

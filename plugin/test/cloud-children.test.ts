@@ -4,6 +4,7 @@ import type { JobWidgetRegistry } from "@oh-my-pi/pi-coding-agent/job-widgets/ty
 import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
 import { buildJobTree } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/job-tree";
 import { eventLines } from "../src/event-lines";
+import { LIVE_AGENTS } from "../src/agent-node";
 import { CloudJobs } from "../src/cloud-jobs";
 import type { ThreadDetail, ThreadEvent } from "../src/types";
 import { Watcher, type WatchApi, type WatchSink } from "../src/watch";
@@ -85,6 +86,7 @@ let manager: AsyncJobManager | undefined;
 afterEach(async () => {
 	await manager?.dispose({ timeoutMs: 100 });
 	manager = undefined;
+	LIVE_AGENTS.clear();
 });
 
 function rig(opts: { maxRunningJobs?: number } = {}): Rig {

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +12,9 @@ let root: string;
 let repo: string;
 let allowedSigners: string;
 let env: Record<string, string>;
+let baseCommit: string;
+let oneCommit: string;
+let twoCommit: string;
 
 const git: RawGit = async (args, opts) => {
 	const child = Bun.spawn(["git", ...args], { cwd: opts.cwd, env, stdin: opts.input ?? "ignore", stdout: "pipe", stderr: "pipe" });
@@ -56,6 +59,12 @@ beforeAll(async () => {
 	allowedSigners = join(root, "allowed_signers");
 	await writeFile(allowedSigners, `* ${sshPublicKey(privatePem, "")}\n`);
 	await git(["init", "-q", "-b", "main", repo], { cwd: root });
+	baseCommit = await commit("base.txt", "base");
+	oneCommit = await commit("one.txt", "first change\n\nwith a body, and a non-ASCII word: café", "Bob Builder <bob@example.com>");
+	twoCommit = await commit("two.txt", "second change");
+});
+beforeEach(async () => {
+	await out("checkout", "-q", "-f", "-B", "main", twoCommit);
 });
 afterAll(async () => {
 	await rm(root, { recursive: true, force: true });
@@ -63,9 +72,9 @@ afterAll(async () => {
 
 describe("rewriteSigned", () => {
 	test("signs each commit of the range, keeps tree, author, dates and message, and the base is untouched", async () => {
-		const base = await commit("base.txt", "base");
-		const one = await commit("one.txt", "first change\n\nwith a body, and a non-ASCII word: café", "Bob Builder <bob@example.com>");
-		const two = await commit("two.txt", "second change");
+		const base = baseCommit;
+		const one = oneCommit;
+		const two = twoCommit;
 		const result = await rewriteSigned(git, { repo, base, head: two, privatePem, committer: null });
 		expect(result.rewritten).toBe(2);
 		expect(result.head).not.toBe(two);
@@ -114,7 +123,7 @@ describe("rewriteSigned", () => {
 
 	test("a merge commit gets its rewritten parents", async () => {
 		const base = await out("rev-parse", "HEAD");
-		await out("checkout", "-q", "-b", "side");
+		await out("checkout", "-q", "-B", "side");
 		const side = await commit("side.txt", "side change");
 		await out("checkout", "-q", "main");
 		const mainTip = await commit("main-only.txt", "main change");

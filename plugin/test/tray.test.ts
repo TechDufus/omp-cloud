@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { TerminalNotification } from "@oh-my-pi/pi-tui/driver/notify";
 import type { CardDetails } from "../src/cards";
 import { Deliverer } from "../src/deliver";
@@ -23,6 +23,7 @@ const state = {
 	listed: [] as ThreadSummary[],
 	detail: detail(),
 	stream: undefined as ReadableStreamDefaultController<Uint8Array> | undefined,
+	streams: 0,
 	messages: 0,
 	/** The thread was deleted behind the plugin's back. */
 	gone: false,
@@ -36,13 +37,16 @@ function reset(): void {
 	state.listed = [summary({ id: ID, name: "Fix greeting bug", title: "Add Greet" })];
 	state.detail = working();
 	state.stream = undefined;
+	state.streams = 0;
 	state.messages = 0;
 	state.gone = false;
 }
 
 let server: Bun.Server<undefined>;
+const live: { cloud: Cloud; host: FakeHost }[] = [];
 
-beforeAll(() => {
+beforeEach(() => {
+	reset();
 	server = Bun.serve({
 		port: 0,
 		idleTimeout: 0,
@@ -53,9 +57,16 @@ beforeAll(() => {
 			if (req.method === "GET" && p === "/api/v1/threads") return Response.json({ threads: state.listed });
 			if (req.method === "GET" && p === T) return state.gone ? Response.json({ error: "no such thread" }, { status: 404 }) : Response.json(state.detail);
 			if (req.method === "GET" && p === `${T}/events`) {
+				let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
 				const body = new ReadableStream<Uint8Array>({
-					start: c => void (state.stream = c),
-					cancel: () => void (state.stream = undefined),
+					start: c => {
+						ctrl = c;
+						state.stream = c;
+						state.streams++;
+					},
+					cancel: () => {
+						if (state.stream === ctrl) state.stream = undefined;
+					},
 				});
 				return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 			}
@@ -69,17 +80,12 @@ beforeAll(() => {
 	});
 });
 
-afterAll(() => server.stop(true));
-
-beforeEach(reset);
-
-const live: { cloud: Cloud; host: FakeHost }[] = [];
-
 afterEach(async () => {
 	for (const { cloud, host } of live.splice(0)) {
 		await cloud.handle("unwatch", host.host as never);
 		cloud.shutdown();
 	}
+	await server.stop(true);
 });
 
 interface Rig {
@@ -104,9 +110,10 @@ async function setup(over: { deliver?: "transcript"; settings?: Record<string, u
 }
 
 /** Sends a message to the thread, which makes the session follow it (the thread then counts as the user's own). */
-async function follow(r: Rig): Promise<void> {
-	await r.cloud.handle(`send ${SHORT} keep going`, r.host.host as never);
-	await until(() => state.stream !== undefined);
+async function follow(r: Rig, text = "keep going"): Promise<void> {
+	const prev = state.streams;
+	await r.cloud.handle(`send ${SHORT} ${text}`, r.host.host as never);
+	await until(() => state.streams > prev && state.stream !== undefined);
 }
 
 async function push(kind: string, seq: number): Promise<void> {
@@ -251,6 +258,7 @@ describe("OSC 7501 records", () => {
 			await until(() => r.records.length === 2);
 			expect(r.records[1]).toBe(clearOf(`omp-cloud/${ID}`));
 			await r.cloud.handle("unwatch", r.host.host as never);
+			r.cloud.shutdown();
 		}
 	});
 
@@ -261,7 +269,7 @@ describe("OSC 7501 records", () => {
 		await push("turn_done", 1);
 		await until(() => r.records.length === 1);
 		state.detail = detail({ id: ID, name: "Fix greeting bug", title: "Add Greet", phase: "working", turns: [turn(1), turn(2, { state: "running" })] });
-		await r.cloud.handle(`send ${SHORT} more`, r.host.host as never);
+		await follow(r, "more");
 		state.detail = detail({
 			id: ID,
 			name: "Fix greeting bug",
@@ -332,6 +340,7 @@ describe("the desktop notification follows omp's own settings", () => {
 		await push("turn_failed", 1);
 		await until(() => off.records.length === 1);
 		expect(off.terminal).toEqual([]);
+		off.cloud.shutdown();
 
 		reset();
 		const on = await setup({ settings: { "error.notify": "on" } });
@@ -340,6 +349,7 @@ describe("the desktop notification follows omp's own settings", () => {
 		await push("turn_failed", 1);
 		await until(() => on.terminal.length === 1);
 		expect(on.terminal[0]?.type).toBe("error");
+		on.cloud.shutdown();
 
 		reset();
 		const ask = await setup({ settings: { "ask.notify": "off" } });
@@ -534,8 +544,7 @@ describe("the inbox of a thread that is gone or announced twice", () => {
 		await push("turn_done", 1);
 		await until(() => r.records.length === 1);
 		state.detail = detail({ id: ID, name: "Fix greeting bug", title: "Add Greet", phase: "working", turns: [turn(1), turn(2, { state: "running" })] });
-		await r.cloud.handle(`send ${SHORT} again`, r.host.host as never);
-		await until(() => state.stream !== undefined);
+		await follow(r, "again");
 		state.gone = true;
 		await push("turn_started", 5);
 		await until(() => r.records.length === 2);
