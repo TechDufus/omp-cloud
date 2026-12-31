@@ -253,6 +253,10 @@ export class Cloud implements CardActions, ToolCloud {
 	#threads: ThreadSummary[] = [];
 	#watcher: Watcher | undefined;
 	#watcherKey = "";
+	/** Set by `shutdown()`: background restore and in-flight watch lookups stop instead of opening followers or registering agents. */
+	#closed = false;
+	/** Bumped by `/cloud unwatch`, disconnect and `shutdown()`: an in-flight watch or follow started before it never opens a follower. */
+	#watchEpoch = 0;
 	/** Threads `follow` is starting to follow: followed already, though the watcher does not know them yet. */
 	readonly #starting = new Set<string>();
 	/** What the user's own threads reported while they worked elsewhere. */
@@ -366,13 +370,18 @@ export class Cloud implements CardActions, ToolCloud {
 			answer: async (host, thread, turn, id, body) => (await this.#session(host, "quick")).client.answer(thread, turn, id, body),
 			// A thread the model started has its `ask` questions answered by the model; the user's own (approvals, the push) are the user's.
 			modelOwns: (host, thread) => this.#deliver.originOf(host, thread) === "tool",
-			answered: async (host, thread, answered, left) => this.#reportAnswers(host, await this.#session(host, "quick"), thread, answered, left),
+			answered: async (host, thread, answered, left) => {
+				const watchEpoch = this.#watchEpoch;
+				await this.#reportAnswers(host, await this.#session(host, "quick"), thread, answered, left, watchEpoch);
+			},
 			tag: thread => this.#tag(thread),
 		});
 	}
 
 	/** The session is ending: the terminal keeps no record this plugin wrote, and nothing listens any more. */
 	shutdown(): void {
+		this.#closed = true;
+		this.#watchEpoch++;
 		this.#watcher?.unwatch();
 		this.#programStatus.dispose();
 		this.#updates.stop();
@@ -489,6 +498,7 @@ export class Cloud implements CardActions, ToolCloud {
 	 * resolves in the background and a failure is reported to the user.
 	 */
 	follow(thread: string, opts: { origin: ThreadOrigin }): void {
+		if (this.#closed) return;
 		const ctx = this.#ctx;
 		const was = ctx ? this.#deliver.originOf(ctx, thread) : undefined;
 		if (ctx && opts.origin === "tool") this.#markUsed(ctx, thread);
@@ -498,10 +508,16 @@ export class Cloud implements CardActions, ToolCloud {
 			if (opts.origin === "tool") this.#jobs?.adopt(thread);
 		}
 		if (!ctx || this.#watcher?.followed(thread) || this.#starting.has(thread)) return;
+		const epoch = this.#watchEpoch;
 		this.#starting.add(thread);
 		void this.#session(ctx, "full")
-			.then(s => this.#getWatcher(ctx, s).watch(thread))
-			.catch((e: unknown) => ctx.ui.notify(`☁ cannot follow ${this.#tag(thread)}: ${errorText(e)}`, "warning"))
+			.then(s => {
+				if (this.#closed || this.#watchEpoch !== epoch) return;
+				return this.#getWatcher(ctx, s).watch(thread);
+			})
+			.catch((e: unknown) => {
+				if (!this.#closed) ctx.ui.notify(`☁ cannot follow ${this.#tag(thread)}: ${errorText(e)}`, "warning");
+			})
 			.finally(() => this.#starting.delete(thread));
 	}
 
@@ -555,6 +571,8 @@ export class Cloud implements CardActions, ToolCloud {
 	 * has nothing to follow (its commands report the connection).
 	 */
 	async followSession(ctx: Host): Promise<void> {
+		if (this.#closed) return;
+		const epoch = this.#watchEpoch;
 		this.#ctx = ctx;
 		const named = threadsFromEntries(ctx.sessionManager.getEntries?.() ?? []);
 		// The cloud agents of another session's threads are not this session's peers.
@@ -562,15 +580,20 @@ export class Cloud implements CardActions, ToolCloud {
 		if (named.size === 0) return;
 		try {
 			const s = await this.#session(ctx, "full");
+			if (this.#closed || this.#watchEpoch !== epoch) return;
 			const threads = await this.#threadList(s);
+			if (this.#closed || this.#watchEpoch !== epoch) return;
 			for (const t of threads) {
+				if (this.#closed || this.#watchEpoch !== epoch) return;
 				if (!named.has(t.id) || (t.phase !== "starting" && t.phase !== "working" && t.phase !== "waiting" && t.queued === 0)) continue;
 				if (this.#watcher?.watching.includes(t.id)) continue;
 				await this.#getWatcher(ctx, s).watch(t.id);
 			}
 			// The threads with nothing running are agents too: the model can write to one to start its next turn.
 			for (const t of threads.filter(x => named.has(x.id) && this.#agents.agentId(x.id) === undefined).slice(0, FOLLOWED_IDLE_MAX)) {
+				if (this.#closed || this.#watchEpoch !== epoch) return;
 				const detail = await s.client.thread(t.id).catch(() => undefined);
+				if (this.#closed || this.#watchEpoch !== epoch) return;
 				if (detail) {
 					this.#agents.observe(detail);
 					QUESTIONS.settle(detail.id, detail.turns);
@@ -684,6 +707,7 @@ export class Cloud implements CardActions, ToolCloud {
 	}
 
 	async #dispatch(args: string, ctx: CommandHost): Promise<void> {
+		const watchEpoch = this.#watchEpoch;
 		const parsed = parseCommand(args);
 		if (parsed.kind === "error") {
 			ctx.ui.notify(parsed.message, "error");
@@ -691,6 +715,7 @@ export class Cloud implements CardActions, ToolCloud {
 		}
 		if (parsed.kind === "help") return this.#help(ctx);
 		if (parsed.kind === "unwatch") {
+			this.#watchEpoch++;
 			if (this.#watcher) this.#watcher.unwatch();
 			else {
 				ctx.ui.setWidget(WIDGET_KEY, undefined);
@@ -761,7 +786,7 @@ export class Cloud implements CardActions, ToolCloud {
 		}
 		if (parsed.kind === "hub") return this.#hub(ctx, s);
 		const [, cmd] = await Promise.all([this.#threadList(s), resolveParsed(parsed, s.client, { jobOf: id => this.#jobs?.jobId(id) })]);
-		await this.#run(cmd, ctx, s);
+		await this.#run(cmd, ctx, s, watchEpoch);
 	}
 
 	async #threadList(s: Session): Promise<ThreadSummary[]> {
@@ -784,10 +809,11 @@ export class Cloud implements CardActions, ToolCloud {
 	}
 
 	/** `/cloud send`: queues the message (saying so when the thread restores from the archive first) and follows the thread. */
-	async #send(ctx: Host, s: Session, thread: string, text: string, label: string = this.#tag(thread)): Promise<void> {
+	async #send(ctx: Host, s: Session, thread: string, text: string, label: string = this.#tag(thread), watchEpoch = this.#watchEpoch): Promise<void> {
 		const sent = await this.#queue(s, thread, text);
 		if (sent.restoring) ctx.ui.notify(restoringText(label), "info");
 		ctx.ui.notify(`☁ queued turn ${sent.turn} on ${label}`, "info");
+		if (this.#closed || this.#watchEpoch !== watchEpoch) return;
 		await this.#getWatcher(ctx, s).watch(thread);
 	}
 
@@ -808,7 +834,7 @@ export class Cloud implements CardActions, ToolCloud {
 		else this.#deliver.post(ctx, showCard(t));
 	}
 
-	async #run(cmd: Command, ctx: CommandHost, s: Session): Promise<void> {
+	async #run(cmd: Command, ctx: CommandHost, s: Session, watchEpoch: number): Promise<void> {
 		switch (cmd.kind) {
 			case "error":
 				ctx.ui.notify(cmd.message, "error");
@@ -820,15 +846,16 @@ export class Cloud implements CardActions, ToolCloud {
 				this.#showThread(ctx, await s.client.thread(cmd.thread));
 				return;
 			case "watch": {
+				if (this.#closed || this.#watchEpoch !== watchEpoch) return;
 				const idle = await this.#getWatcher(ctx, s).watch(cmd.thread);
-				if (idle) this.#showThread(ctx, idle);
+				if (idle && !this.#closed && this.#watchEpoch === watchEpoch) this.#showThread(ctx, idle);
 				return;
 			}
 			case "send":
-				await this.#send(ctx, s, cmd.thread, cmd.text);
+				await this.#send(ctx, s, cmd.thread, cmd.text, undefined, watchEpoch);
 				return;
 			case "answer":
-				await this.#answer(ctx, s, cmd.thread, cmd.text);
+				await this.#answer(ctx, s, cmd.thread, cmd.text, watchEpoch);
 				return;
 			case "stop":
 				await this.#stop(ctx, s, cmd.thread);
@@ -1093,6 +1120,7 @@ export class Cloud implements CardActions, ToolCloud {
 		if (!paired) throw new UserError("☁ this machine is not paired; /cloud connect <code> pairs it");
 		const gone = await runDisconnect({ connectionFile: cfg.connectionFile, paired, ui: ctx.ui, force, stopForwarder: () => this.stopForwarder(), tuning: quickTuning(this.#tuning) });
 		if (gone) {
+			this.#watchEpoch++;
 			this.#watcher?.unwatch();
 			this.#watcher = undefined;
 		}
@@ -1326,14 +1354,14 @@ export class Cloud implements CardActions, ToolCloud {
 	// Questions
 	// -----------------------------------------------------------------------
 
-	async #answer(ctx: Host, s: Session, thread: string, text?: string): Promise<void> {
+	async #answer(ctx: Host, s: Session, thread: string, text?: string, watchEpoch = this.#watchEpoch): Promise<void> {
 		const out = await answerThread(s.client, thread, ctx.ui, text);
 		if (out.answered.length === 0) this.#autoAsk.unanswered(ctx, thread, out.turn, out.asked);
-		await this.#reportAnswers(ctx, s, thread, out.answered, out.left);
+		await this.#reportAnswers(ctx, s, thread, out.answered, out.left, watchEpoch);
 	}
 
 	/** What an answer did: what was answered, what still waits, and following the thread on. */
-	async #reportAnswers(ctx: Host, s: Session, thread: string, answered: readonly Question[], left: number): Promise<void> {
+	async #reportAnswers(ctx: Host, s: Session, thread: string, answered: readonly Question[], left: number, watchEpoch = this.#watchEpoch): Promise<void> {
 		if (left === 0) this.#inbox.resolve(thread, "question");
 		for (const q of answered) ctx.ui.notify(`☁ answered ${answerSummary(q)}`, "info");
 		if (answered.length === 0) {
@@ -1341,6 +1369,7 @@ export class Cloud implements CardActions, ToolCloud {
 			return;
 		}
 		if (left > 0) ctx.ui.notify(`☁ ${plural(left, "question")} still wait on ${this.#tag(thread)}: /cloud answer ${shortName(thread)}`, "warning");
+		if (this.#closed || this.#watchEpoch !== watchEpoch) return;
 		await this.#getWatcher(ctx, s).watch(thread);
 	}
 
@@ -1358,6 +1387,7 @@ export class Cloud implements CardActions, ToolCloud {
 	}
 
 	async #act(ctx: Host, thread: string, act: CardAct): Promise<void> {
+		const watchEpoch = this.#watchEpoch;
 		try {
 			const s = await this.#session(ctx, "quick");
 			if (act.kind === "update") return await this.#updateCommand(ctx, s);
@@ -1384,7 +1414,7 @@ export class Cloud implements CardActions, ToolCloud {
 			if (!known) throw new UserError(`☁ ${shortName(thread)} no longer exists`);
 			switch (act.kind) {
 				case "reply":
-					return await this.#reply(ctx, s, known);
+					return await this.#reply(ctx, s, known, watchEpoch);
 				case "pull":
 					return await this.#pull(ctx, s, thread);
 				case "show":
@@ -1399,9 +1429,9 @@ export class Cloud implements CardActions, ToolCloud {
 					return await this.#resume(command, s, thread);
 				}
 				case "answer":
-					return await this.#answerCard(ctx, s, thread, act.question, act.option);
+					return await this.#answerCard(ctx, s, thread, act.question, act.option, watchEpoch);
 				case "answer-other":
-					return await this.#answerCard(ctx, s, thread, act.question);
+					return await this.#answerCard(ctx, s, thread, act.question, undefined, watchEpoch);
 			}
 		} catch (e) {
 			const gone = e instanceof CloudError && e.status === 404;
@@ -1410,17 +1440,17 @@ export class Cloud implements CardActions, ToolCloud {
 	}
 
 	/** The Reply button: asks for the message and sends it as `/cloud send` does. A cancelled or empty input sends nothing. */
-	async #reply(ctx: Host, s: Session, thread: ThreadSummary): Promise<void> {
+	async #reply(ctx: Host, s: Session, thread: ThreadSummary, watchEpoch = this.#watchEpoch): Promise<void> {
 		if (!ctx.ui.input) throw new UserError(`☁ this host cannot prompt; use /cloud send ${shortName(thread.id)} <message>`);
 		const text = (await ctx.ui.input(`Reply to ${threadHeading(thread, 60)} · ${shortName(thread.id)}`, "message"))?.trim();
-		if (text) await this.#send(ctx, s, thread.id, text);
+		if (text) await this.#send(ctx, s, thread.id, text, undefined, watchEpoch);
 	}
 
 	/**
 	 * An answer button: `option` answers the question with that option of its list; without it the user types an answer (or, for a
 	 * several-choice question, picks through omp's prompts as `/cloud answer` does). `question` is `<turn>:<id>` as the card says.
 	 */
-	async #answerCard(ctx: Host, s: Session, thread: string, question: string, option?: number): Promise<void> {
+	async #answerCard(ctx: Host, s: Session, thread: string, question: string, option?: number, watchEpoch = this.#watchEpoch): Promise<void> {
 		const [turnText = "", idText = ""] = question.split(":");
 		const turn = Number(turnText);
 		const id = Number(idText);
@@ -1444,7 +1474,7 @@ export class Cloud implements CardActions, ToolCloud {
 			this.#autoAsk.unanswered(ctx, thread, turn, [q]);
 			return;
 		}
-		await this.#reportAnswers(ctx, s, thread, [await s.client.answer(thread, turn, id, body)], pending.questions.length - 1);
+		await this.#reportAnswers(ctx, s, thread, [await s.client.answer(thread, turn, id, body)], pending.questions.length - 1, watchEpoch);
 	}
 
 	// -----------------------------------------------------------------------

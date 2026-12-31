@@ -363,10 +363,6 @@ export class Watcher {
 	readonly #cloud: (() => string | undefined) | undefined;
 	/** What the widget slot currently holds: `tui` for the live widget, else the joined lines; undefined when it is empty. */
 	#shown: string | undefined;
-	/** Bumped by `unwatch()`: an in-flight `watch()` that started before it never opens a follower. */
-	#epoch = 0;
-	/** Per-thread generation bumped by `watch(id)` and `forget(id)`: a stale or forgotten `watch()` does nothing after its fetch. */
-	readonly #watchGen = new Map<string, number>();
 	/** Aborts the in-flight `thread(id)` fetch of a `watch(id)` when `unwatch()`, `forget(id)` or a newer `watch(id)` supersedes it. */
 	readonly #pendingWatch = new Map<string, AbortController>();
 
@@ -413,9 +409,6 @@ export class Watcher {
 
 	/** Follows `id` while it is active. A thread with nothing to follow is returned for the caller to show (the watcher never prints); null while following. */
 	async watch(id: string): Promise<ThreadDetail | null> {
-		const epoch = this.#epoch;
-		const gen = (this.#watchGen.get(id) ?? 0) + 1;
-		this.#watchGen.set(id, gen);
 		this.#pendingWatch.get(id)?.abort();
 		const ctrl = new AbortController();
 		this.#pendingWatch.set(id, ctrl);
@@ -423,12 +416,12 @@ export class Watcher {
 		try {
 			detail = await this.#api.thread(id, { signal: ctrl.signal });
 		} catch (error) {
-			if (this.#epoch !== epoch || this.#watchGen.get(id) !== gen) return null;
+			if (ctrl.signal.aborted) return null;
 			throw error;
 		} finally {
 			if (this.#pendingWatch.get(id) === ctrl) this.#pendingWatch.delete(id);
 		}
-		if (this.#epoch !== epoch || this.#watchGen.get(id) !== gen) return null;
+		if (ctrl.signal.aborted) return null;
 		this.#agents?.observe(detail);
 		const old = this.#watched.get(id);
 		this.#close(old);
@@ -479,7 +472,6 @@ export class Watcher {
 
 	/** Stops following and clears the widget and the footer status. */
 	unwatch(): void {
-		this.#epoch++;
 		for (const ctrl of this.#pendingWatch.values()) ctrl.abort();
 		this.#pendingWatch.clear();
 		this.#jobs?.releaseAll();
@@ -492,7 +484,6 @@ export class Watcher {
 
 	/** Stops following one thread that was deleted on purpose: its job is released and nobody is told. Waiters on it read `deleted`. */
 	forget(id: string): void {
-		this.#watchGen.set(id, (this.#watchGen.get(id) ?? 0) + 1);
 		this.#pendingWatch.get(id)?.abort();
 		this.#pendingWatch.delete(id);
 		const w = this.#watched.get(id);

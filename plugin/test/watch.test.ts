@@ -245,6 +245,50 @@ describe("Watcher", () => {
 		w.unwatch();
 	});
 
+	test("an aborted watch fetch that rejects settles to null instead of throwing, while a real fetch error still rejects", async () => {
+		const abortable = () =>
+			make(working(), undefined, {
+				thread: (_id, opts) =>
+					new Promise<ThreadDetail>((_resolve, reject) => {
+						opts?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+					}),
+			});
+
+		const u = abortable();
+		const pUnwatch = u.w.watch(ID);
+		u.w.unwatch();
+		expect(await pUnwatch).toBeNull();
+		expect(u.feed.connections).toEqual([]);
+
+		const f = abortable();
+		const pForget = f.w.watch(ID);
+		f.w.forget(ID);
+		expect(await pForget).toBeNull();
+		expect(f.feed.connections).toEqual([]);
+
+		let calls = 0;
+		const r = make(working(), undefined, {
+			thread: (_id, opts) => {
+				calls++;
+				if (calls === 1) {
+					return new Promise<ThreadDetail>((_resolve, reject) => {
+						opts?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+					});
+				}
+				return Promise.resolve(working());
+			},
+		});
+		const p1 = r.w.watch(ID);
+		const p2 = r.w.watch(ID);
+		expect(await p1).toBeNull();
+		expect(await p2).toBeNull();
+		expect(r.feed.of(ID)).toHaveLength(1);
+		r.w.unwatch();
+
+		const err = make(working(), undefined, { thread: () => Promise.reject(new Error("boom")) });
+		await expect(err.w.watch(ID)).rejects.toThrow("boom");
+	});
+
 	test("a dropped stream is resumed with Last-Event-ID and the watch goes on", async () => {
 		const { f, feed, w, set } = make(working());
 		await w.watch(ID);

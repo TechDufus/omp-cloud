@@ -6,6 +6,10 @@ Each section opens with a one- or two-sentence summary, then groups its entries 
 
 ## Unreleased
 
+### Fixed
+
+- **`/cloud unwatch` and session shutdown cancel in-flight watches and restores.** Running `/cloud unwatch` while a `/cloud watch` lookup or detail fetch is in flight, or shutting down omp while a session restore is listing threads, no longer opens a late event stream or registers cloud agents after teardown.
+
 ## 0.10.0 (2026-12-12)
 
 Editors that host Agent Client Protocol agents can run cloud agents: `omp-cloud acp` makes each editor session a cloud thread, and the event stream can carry a reply as it is written. This is Service API 7.
