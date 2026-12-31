@@ -414,11 +414,18 @@ describe("confirming and sudo", () => {
 	});
 
 	test("a declined plan changes nothing", async () => {
-		const r = await node(script(), { answer: false });
+		const r = await node(script(), { typed: "n" });
 		expect(await runNode({ ...ARGS, yes: false }, r.ctx)).toBe(1);
 		expect(r.asked).toEqual(["Continue? [Y/n]"]);
 		expect(r.err.join("")).toContain("nothing was changed");
 		expect(rootCalls(r)).toHaveLength(0);
+	});
+
+	test("Enter alone at [Y/n] continues", async () => {
+		const r = await node(script(), { typed: "" });
+		expect(await runNode({ ...ARGS, yes: false }, r.ctx)).toBe(0);
+		expect(r.asked).toEqual(["Continue? [Y/n]"]);
+		expect(rootCalls(r)).toHaveLength(1);
 	});
 
 	test("sudo that needs a password and no terminal fails before the root part", async () => {

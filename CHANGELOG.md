@@ -11,6 +11,7 @@ Repositories that use git's SHA-256 object format can be handed off.
 ### Fixed
 
 - **Handing off a SHA-256 repository.** A thread of a repository made with `git init --object-format=sha256` failed with `could not prepare the VM` before its first turn. The VM, cached environments, diffs, signing and pushes now follow the repository's own object format.
+- **Enter at `omp-cloud uninstall`'s `Continue? [y/N]` no longer uninstalls.** The prompt showed No as its default but an empty answer was taken as yes, so pressing Enter removed the install, and with `--purge` the config, logins and threads. Only `y` or `yes` continues now; setup's `Continue? [Y/n]` still continues on Enter.
 - **`/cloud unwatch` and session shutdown cancel in-flight watches and restores.** Running `/cloud unwatch` while a `/cloud watch` lookup or detail fetch is in flight, or shutting down omp while a session restore is listing threads, no longer opens a late event stream or registers cloud agents after teardown.
 
 ## 0.10.0 (2026-12-12)
