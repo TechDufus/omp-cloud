@@ -10,6 +10,7 @@ Repositories that use git's SHA-256 object format can be handed off.
 
 ### Fixed
 
+- **`update.mode: auto` no longer re-installs a release that failed.** A release that failed its install and was rolled back was installed again about 11 minutes later, and again after every rollback, restarting the service each time, because the next check for updates cleared the failure. `auto` now leaves such a release to a click: the pill stays `Update failed: <error>` with Retry across checks, and a newer release is installed by itself as before.
 - **Handing off a SHA-256 repository.** A thread of a repository made with `git init --object-format=sha256` failed with `could not prepare the VM` before its first turn. The VM, cached environments, diffs, signing and pushes now follow the repository's own object format.
 - **`/cloud unwatch` and session shutdown cancel in-flight watches and restores.** Running `/cloud unwatch` while a `/cloud watch` lookup or detail fetch is in flight, or shutting down omp while a session restore is listing threads, no longer opens a late event stream or registers cloud agents after teardown.
 
