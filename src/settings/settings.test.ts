@@ -44,6 +44,21 @@ describe("update.token is a secret when it is a literal", () => {
 		expect(settings.get("update.token")).toBe(LITERAL);
 	});
 
+	test("the placeholder is refused as a value, so sending back what was read keeps the token", () => {
+		settings.apply({ "update.token": LITERAL }, "owner");
+		for (const echoed of [viewOf()?.value, " (set) "]) {
+			expect(thrown(() => settings.apply({ "update.token": echoed, "update.mode": "auto" }, "owner"))).toBeInstanceOf(SettingError);
+		}
+		expect(settings.get("update.token")).toBe(LITERAL);
+		expect(settings.get("update.mode")).not.toBe("auto");
+		expect(rows()).toHaveLength(1);
+
+		settings.apply({ "update.token": "ghp_AnotherSECRETvalue" }, "owner");
+		expect(settings.get("update.token")).toBe("ghp_AnotherSECRETvalue");
+		settings.apply({ "update.token": "" }, "owner");
+		expect(viewOf()).toMatchObject({ value: "", source: "default" });
+	});
+
 	test("a !command and an environment variable name are shown as they are; so is empty", () => {
 		for (const reference of ["!/usr/bin/gh auth token", "GH_TOKEN", "_X1"]) {
 			settings.apply({ "update.token": reference }, "owner");

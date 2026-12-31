@@ -538,7 +538,12 @@ export const REGISTRY: Registry = {
 			if (typeof raw !== "string" || raw.length > MAX_TOKEN_REFERENCE_CHARS || /[\u0000-\u001f\u007f]/.test(raw)) {
 				throw new SettingError(`update.token must be a string of at most ${MAX_TOKEN_REFERENCE_CHARS} characters without control characters`);
 			}
-			return raw.trim();
+			const token = raw.trim();
+			// A client that sends back what it read would otherwise replace the stored token with the placeholder.
+			if (token === REDACTED) {
+				throw new SettingError(`update.token must not be ${REDACTED}: that is how a stored token is shown, not a token; leave the key out to keep the token`);
+			}
+			return token;
 		},
 		redact: (value) => (isSecretLiteral(value) ? REDACTED : value),
 	},

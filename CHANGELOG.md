@@ -11,6 +11,7 @@ Repositories that use git's SHA-256 object format can be handed off.
 ### Fixed
 
 - **Handing off a SHA-256 repository.** A thread of a repository made with `git init --object-format=sha256` failed with `could not prepare the VM` before its first turn. The VM, cached environments, diffs, signing and pushes now follow the repository's own object format.
+- **Saving the `update.token` card no longer replaces the token.** A token stored as a literal is shown as `(set)`, and pressing Save on its card in the dashboard's Settings page stored the text `(set)` as the token, so update checks of a private repository or fork failed with `check update.token`. The card now starts empty and saves only a newly typed value (Reset to default removes the token), and the service answers `400` to `(set)` as the value of `update.token` from any client. If your token was lost this way, set it again.
 - **`/cloud unwatch` and session shutdown cancel in-flight watches and restores.** Running `/cloud unwatch` while a `/cloud watch` lookup or detail fetch is in flight, or shutting down omp while a session restore is listing threads, no longer opens a late event stream or registers cloud agents after teardown.
 
 ## 0.10.0 (2026-12-12)
