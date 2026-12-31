@@ -1,5 +1,5 @@
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { agentNode, LiveAgents, LIVE_AGENTS, threadAgentView } from "../src/agent-node";
 import { col } from "../src/ui";
 import { metrics, summary } from "./builders";
@@ -8,7 +8,10 @@ import { paint, tree, walk } from "./ui-tree";
 const ID = "aaaaaak3x9fa";
 const NOW = 1_800_000_000_000;
 
-afterEach(() => LIVE_AGENTS.clear());
+afterEach(() => {
+	setSystemTime();
+	LIVE_AGENTS.clear();
+});
 
 function progress(over: Partial<AgentProgress> = {}): AgentProgress {
 	return { index: 0, id: "FixGreetingBug", agent: "cloud", agentSource: "user", status: "running", task: "fix it", recentTools: [], recentOutput: [], toolCount: 4, tokens: 12_000, requests: 3, cost: 0.42, durationMs: 9_000, contextTokens: 50_000, contextWindow: 200_000, currentTool: "bash", currentToolIntent: "Running tests", currentToolStartMs: NOW - 2_000, ...over };
@@ -24,6 +27,7 @@ describe("a cloud thread as omp's agent row", () => {
 	});
 
 	test("while its turn runs, the row shows the call in flight with its intent and clock and the running stats", () => {
+		setSystemTime(new Date(NOW));
 		LIVE_AGENTS.setProgress(ID, progress());
 		const p = tree(agentNode(threadAgentView(summary({ id: ID, phase: "working" }), { name: "FixGreetingBug", now: NOW, expanded: true }))).p;
 		expect(p).toMatchObject({ status: "running", tool: { name: "bash", intent: "Running tests", age: 2_000 } });

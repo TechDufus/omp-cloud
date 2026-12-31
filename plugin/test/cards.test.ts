@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { computed, isUiNode, setNativeRenderingForTest, type UiEvent, type UiNode } from "@oh-my-pi/pi-tui";
@@ -127,6 +127,7 @@ const NO_ACTIONS: CardActions = { run() {} };
 
 /** pi-tui's host flag that a Tern terminal draws the nodes: off (a plain terminal) unless a test turns it on. */
 afterEach(() => {
+	setSystemTime();
 	setNativeRenderingForTest(false);
 	LIVE_AGENTS.clear();
 	QUESTIONS.clear();
@@ -1496,6 +1497,7 @@ describe("buttons on hand-off, result and question cards", () => {
 		});
 
 		test("a hand-off follows the session's job of its thread: the call in flight, the clock and the running stats while the turn runs, the settled stats after, and the agents it started nest under it", () => {
+			setSystemTime(new Date("2026-10-20T00:00:00Z"));
 			tern();
 			const root = render(launch());
 			// The job reports before the ledger has heard of the turn.
