@@ -26,7 +26,7 @@ How the repository is laid out, and the commands that build, test and check it.
 ## Commands
 
 ```sh
-mise run test              # unit tests (bun test); `bun test src/setup` runs the setup, doctor and uninstall tests alone
+mise run test              # unit tests (bun test --parallel --no-isolate); `bun test src/setup` runs the setup, doctor and uninstall tests alone
 mise run typecheck         # tsc --noEmit, service, dashboard client and website
 mise run smoke             # curl the API of a fresh service, no VM
 mise run scenario          # API end to end on local vmon, fake model

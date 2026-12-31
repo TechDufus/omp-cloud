@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { appendFile, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -6,6 +6,9 @@ import { run } from "../src/exec";
 import { readArchiveJournal } from "../src/session-sync";
 import { isRecord } from "../src/guards";
 import { cleanup, ompHome, syncInto, tmp } from "./helpers";
+
+// Tests spawn multiple real `omp session pack` subprocesses; bun's 5 s default leaves a contended parallel worker no margin.
+setDefaultTimeout(15_000);
 
 afterEach(cleanup);
 
