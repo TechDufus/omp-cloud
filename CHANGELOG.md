@@ -11,6 +11,7 @@ Repositories that use git's SHA-256 object format can be handed off.
 ### Fixed
 
 - **Handing off a SHA-256 repository.** A thread of a repository made with `git init --object-format=sha256` failed with `could not prepare the VM` before its first turn. The VM, cached environments, diffs, signing and pushes now follow the repository's own object format.
+- **A reply that contains a pull request section marker no longer leaks out of the section.** When an agent's reply or a thread's name contained `<!-- omp-cloud:end -->`, the next push replaced only part of the omp-cloud section of the pull request's body and left the rest of the old reply below it, growing with each such push. Markers in the reply, name and model are now made inert with a zero-width space, so each update replaces the whole section; text already left behind in an open pull request must be deleted by hand.
 - **`/cloud unwatch` and session shutdown cancel in-flight watches and restores.** Running `/cloud unwatch` while a `/cloud watch` lookup or detail fetch is in flight, or shutting down omp while a session restore is listing threads, no longer opens a late event stream or registers cloud agents after teardown.
 
 ## 0.10.0 (2026-12-12)
