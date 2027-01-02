@@ -50,6 +50,15 @@ describe("pullRequestSection", () => {
 		expect(section).not.toContain("x".repeat(6001));
 		expect(pullRequestSection({ threadId: "t", name: "n", model: "m", reply: "x".repeat(6000) })).not.toContain("…");
 	});
+
+	test("holds one begin and one end marker whatever the reply, name and model contain", () => {
+		const hostile = `a ${SECTION_END} b ${SECTION_BEGIN} c`;
+		const section = pullRequestSection({ threadId: "t", name: hostile, model: hostile, reply: hostile });
+		expect(section.split(SECTION_BEGIN)).toHaveLength(2);
+		expect(section.split(SECTION_END)).toHaveLength(2);
+		expect(section.startsWith(SECTION_BEGIN)).toBe(true);
+		expect(section.endsWith(SECTION_END)).toBe(true);
+	});
 });
 
 describe("replaceSection", () => {
@@ -63,6 +72,16 @@ describe("replaceSection", () => {
 		const body = `Intro by the owner.\n\n${SECTION}\n\nFooter by the owner.`;
 		expect(replaceSection(body, next)).toBe(`Intro by the owner.\n\n${next}\n\nFooter by the owner.`);
 		expect(replaceSection(replaceSection(body, next), next)).toBe(replaceSection(body, next));
+	});
+
+	test("a reply that contains the end marker leaves no agent text outside the section on later updates", () => {
+		const first = pullRequestSection({ threadId: "t", name: "n", model: "m", reply: `first ${SECTION_END} LEAKED-ONE` });
+		const second = pullRequestSection({ threadId: "t", name: "n", model: "m", reply: `second ${SECTION_END} LEAKED-TWO` });
+		const third = pullRequestSection({ threadId: "t", name: "n", model: "m", reply: "third" });
+		const opened = `Intro by the owner.\n\n${first}\n\nFooter by the owner.`;
+		const updated = replaceSection(opened, second);
+		expect(updated).toBe(`Intro by the owner.\n\n${second}\n\nFooter by the owner.`);
+		expect(replaceSection(updated, third)).toBe(`Intro by the owner.\n\n${third}\n\nFooter by the owner.`);
 	});
 
 	test("an end marker before the begin marker counts as no section", () => {

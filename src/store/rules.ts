@@ -19,8 +19,16 @@ export const MAX_TITLE_CHARS = 80;
 export function cutChars(text: string, max: number): string {
 	// A code point takes one or two UTF-16 units, so a string of at most `max` units cannot be longer in code points.
 	if (text.length <= max) return text;
-	const points = Array.from(text);
-	return points.length <= max ? text : points.slice(0, max).join("");
+	if (max <= 0) return "";
+	let units = 0;
+	let points = 0;
+	while (units < text.length && points < max) {
+		const code = text.charCodeAt(units);
+		// Surrogate pair occupies 2 UTF-16 code units for 1 Unicode code point.
+		units += code >= 0xd800 && code <= 0xdbff && units + 1 < text.length && (text.charCodeAt(units + 1) & 0xfc00) === 0xdc00 ? 2 : 1;
+		points += 1;
+	}
+	return units >= text.length ? text : text.slice(0, units);
 }
 
 /**

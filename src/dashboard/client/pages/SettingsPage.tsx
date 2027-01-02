@@ -36,8 +36,17 @@ function display(value: unknown): string {
 	return JSON.stringify(value) ?? "";
 }
 
-/** The editor's starting text for a setting; booleans keep their state apart in a checkbox. */
+/** What the service shows in place of a stored secret (`REDACTED` in `src/settings/registry.ts`); it refuses it as a value. */
+const REDACTED = "(set)";
+
+/** Whether the setting's value is a stored secret the service does not show: there is nothing to edit, only to replace. */
+function isHidden(setting: Setting): boolean {
+	return setting.type === "string" && setting.value === REDACTED;
+}
+
+/** The editor's starting text for a setting; booleans keep their state apart in a checkbox. A hidden secret starts empty. */
 function initialText(setting: Setting): string {
+	if (isHidden(setting)) return "";
 	const { value } = setting;
 	switch (setting.type) {
 		case "enum":
@@ -151,7 +160,16 @@ function Editor({ setting, text, checked, onText, onChecked }: EditorProps) {
 				/>
 			);
 		default:
-			return <input className="input mono" type="text" value={text} onChange={event => onText(event.target.value)} aria-label={setting.key} />;
+			return (
+				<input
+					className="input mono"
+					type="text"
+					placeholder={isHidden(setting) ? `${REDACTED}: type a new value to replace it` : undefined}
+					value={text}
+					onChange={event => onText(event.target.value)}
+					aria-label={setting.key}
+				/>
+			);
 	}
 }
 
@@ -162,6 +180,8 @@ function SettingCard({ setting, readOnly, onApplied }: { setting: Setting; readO
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	const stored = setting.source === "stored";
+	// An empty draft over a hidden secret is "not typed yet", not "clear it": Reset to default is what removes the secret.
+	const untouchedSecret = isHidden(setting) && text.trim() === "";
 
 	async function apply(read: () => unknown): Promise<void> {
 		let value: unknown;
@@ -205,7 +225,8 @@ function SettingCard({ setting, readOnly, onApplied }: { setting: Setting; readO
 							type="button"
 							className="btn"
 							data-variant="primary"
-							disabled={busy}
+							disabled={busy || untouchedSecret}
+							title={untouchedSecret ? "Type a new value to replace the stored one, or reset to default to remove it" : undefined}
 							onClick={() => void apply(() => readValue(setting, text, checked))}
 						>
 							Save

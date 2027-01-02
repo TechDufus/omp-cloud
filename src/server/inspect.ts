@@ -58,13 +58,14 @@ export function repoPath(raw: string, name: string): string {
 
 /** The commits a diff compares: the handoff commit or the head of the previous turn that recorded one, then the head of `turn` (the newest recorded head without it). */
 function diffRange(store: Store, thread: Thread, turn: number | null): { base: string; head: string } {
-	const recorded = store.turns(thread.id).filter((t) => t.head !== "");
+	const all = store.turnHeads(thread.id);
+	const recorded = all.filter((t) => t.head !== "");
 	if (turn === null) {
 		const newest = recorded.at(-1);
 		if (newest === undefined) throw new ApiError(404, "no result yet");
 		return { base: thread.repo.handoffCommit, head: newest.head };
 	}
-	const found = store.turns(thread.id).find((t) => t.id === turn);
+	const found = all.find((t) => t.id === turn);
 	if (found === undefined) throw new ApiError(404, `no turn ${turn}`);
 	if (found.head === "") throw new ApiError(404, `turn ${turn} recorded no head`);
 	const previous = recorded.filter((t) => t.id < turn).at(-1);
@@ -143,8 +144,8 @@ function refCommit(store: Store, thread: Thread, url: URL): { ref: "head" | "bas
 	const ref = url.searchParams.get("ref") ?? "head";
 	if (ref === "base") return { ref, commit: thread.repo.handoffCommit };
 	if (ref !== "head") throw new ApiError(400, "ref must be head or base");
-	const head = store.threadStats(thread.id).resultTurn?.head;
-	if (head === undefined) throw new ApiError(404, "no result yet");
+	const head = store.resultHead(thread.id);
+	if (head === null) throw new ApiError(404, "no result yet");
 	return { ref, commit: head };
 }
 

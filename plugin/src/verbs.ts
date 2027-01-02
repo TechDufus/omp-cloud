@@ -87,6 +87,10 @@ function connectionKey(conn: Connection): string {
 	return [conn.url, createHash("sha256").update(conn.token).digest("hex"), conn.paired?.server.fingerprint ?? ""].join("\n");
 }
 
+function clientCacheKey(conn: Connection, key: string, patience: "quick" | "full"): string {
+	return [key, conn.paired?.server.addresses.join(",") ?? "", conn.unauthorizedHint ?? "", patience].join("\n");
+}
+
 function errorText(e: unknown): string {
 	if (e instanceof CloudError) return cloudErrorText(e);
 	return e instanceof Error ? e.message : String(e);
@@ -271,6 +275,8 @@ export class Cloud implements CardActions, ToolCloud {
 	#commandCtx: CommandHost | undefined;
 	#forwarder: DashboardForwarder | undefined;
 	#forwarderKey = "";
+	/** Reused clients per `(connectionKey, patience)` so `#whoami` capability cache hits across commands and tool calls. */
+	readonly #clients = new Map<string, CloudClient>();
 	/** The running previews, keyed `<thread id>:<port>`; each remembers the connection it was started on. */
 	readonly #previews = new Map<string, { forwarder: PreviewForwarder; connection: string }>();
 	/** The cloud each session picked, by session id; read from the session's entries on first use. */
@@ -388,6 +394,7 @@ export class Cloud implements CardActions, ToolCloud {
 		this.#autoAsk.close();
 		this.#agents.dispose();
 		this.stopForwarder();
+		this.#clients.clear();
 		LIVE_AGENTS.clear();
 		QUESTIONS.clear();
 		AGENT_IDS.clear();
@@ -444,7 +451,14 @@ export class Cloud implements CardActions, ToolCloud {
 		const { cfg, root } = await this.#config(ctx);
 		this.#deliverMode = cfg.deliver;
 		const conn = await resolveConnection(cfg, this.#targetOf(ctx));
-		return { cfg, conn, client: clientFor(conn, patience === "quick" ? quickTuning(this.#tuning) : this.#tuning), root, key: connectionKey(conn) };
+		const key = connectionKey(conn);
+		const cacheKey = clientCacheKey(conn, key, patience);
+		let client = this.#clients.get(cacheKey);
+		if (!client) {
+			client = clientFor(conn, patience === "quick" ? quickTuning(this.#tuning) : this.#tuning);
+			this.#clients.set(cacheKey, client);
+		}
+		return { cfg, conn, client, root, key };
 	}
 
 	/** The live watcher, rebuilt when the URL, the token or the pinned certificate changed: it holds a client of the old connection. */
@@ -702,6 +716,7 @@ export class Cloud implements CardActions, ToolCloud {
 		const vmon = vmonMoveText(status.vmon, vmonMoves(status.vmon) ? (await readCapacity(s.client, who))?.machines.total : undefined);
 		if (!(await ctx.ui.confirm("Update omp-cloud", `Install omp-cloud ${version || "the new version"} and restart the cloud service? It is unreachable for a moment while it restarts.${running}${vmon === "" ? "" : ` ${vmon}`}`))) return;
 		const applying = (await s.client.applyUpdate()) || version;
+		this.#clients.clear();
 		this.#updates.applying(applying);
 		ctx.ui.notify(`☁ installing omp-cloud ${applying}: the service restarts in a moment`, "info");
 	}
@@ -873,9 +888,7 @@ export class Cloud implements CardActions, ToolCloud {
 				const tag = this.#tag(cmd.thread);
 				if (!(await ctx.ui.confirm("Delete cloud thread", `Delete ${tag} and its result?`))) return;
 				await s.client.deleteThread(cmd.thread);
-				this.#threads = this.#threads.filter(t => t.id !== cmd.thread);
-				this.#agents.release(cmd.thread);
-				this.#inbox.forget(cmd.thread);
+				this.forgetThread(cmd.thread);
 				ctx.ui.notify(`☁ deleted ${tag}`, "info");
 				return;
 			}
@@ -1317,9 +1330,7 @@ export class Cloud implements CardActions, ToolCloud {
 					const tag = r.label;
 					if (!(await ctx.ui.confirm("Delete cloud thread", `Delete ${tag} and its result?`))) return true;
 					await s.client.deleteThread(r.thread);
-					this.#threads = this.#threads.filter(t => t.id !== r.thread);
-					this.#agents.release(r.thread);
-					this.#inbox.forget(r.thread);
+					this.forgetThread(r.thread);
 					ctx.ui.notify(`☁ deleted ${tag}`, "info");
 					return true;
 				}
@@ -1410,16 +1421,17 @@ export class Cloud implements CardActions, ToolCloud {
 				await this.#openDashboardUrl(url, act.kind === "preview-browser" ? "browser" : "auto");
 				return;
 			}
-			const known = (await this.#threadList(s)).find(t => t.id === thread);
-			if (!known) throw new UserError(`☁ ${shortName(thread)} no longer exists`);
+			const known = await s.client.thread(thread);
+			const summary: ThreadSummary = { ...known, turns: known.turns.length, workspace: known.paths.workspace, warnings: [] };
+			this.#threads = [summary, ...this.#threads.filter(t => t.id !== known.id)];
 			switch (act.kind) {
 				case "reply":
-					return await this.#reply(ctx, s, known, watchEpoch);
+					return await this.#reply(ctx, s, summary, watchEpoch);
 				case "pull":
 					return await this.#pull(ctx, s, thread);
 				case "show":
 					this.#inbox.read(thread);
-					this.#showThread(ctx, await s.client.thread(thread));
+					this.#showThread(ctx, known);
 					return;
 				case "stop":
 					return await this.#stop(ctx, s, thread);
@@ -1753,6 +1765,7 @@ export class Cloud implements CardActions, ToolCloud {
 		const s = await this.#session(ctx, "quick");
 		await this.#offerLogin(ctx, s);
 		return this.#serialized(s.root ?? ctx.cwd, async () => {
+			let lastPhase = "";
 			const batch = await launchBatch({
 				host: ctx,
 				pi: this.#pi,
@@ -1766,6 +1779,15 @@ export class Cloud implements CardActions, ToolCloud {
 				home: this.#home,
 				agentDir: this.#pi.pi.settings.getAgentDir(),
 				ownRoot: this.#ownRoot,
+				onProgress: p => {
+					if (p.note) {
+						const label = `☁ ${p.phase}: ${p.note}`;
+						if (label !== lastPhase) {
+							lastPhase = label;
+							ctx.ui.notify(label, "info");
+						}
+					}
+				},
 			});
 			const outcome = batch.outcomes[0];
 			if (!outcome) throw new Error("the handoff produced no outcome");

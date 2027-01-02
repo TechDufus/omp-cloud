@@ -363,7 +363,7 @@ export function detailView(thread: Thread, stats: ThreadStats, turns: Turn[], vm
 		repo: { ...thread.repo },
 		paths: { ...thread.paths },
 		configOverlays: [...thread.configOverlays],
-		policy: structuredClone(thread.policy),
+		policy: { ...thread.policy },
 		setup: thread.setup === null ? null : { run: thread.setup.run, cacheFiles: [...thread.setup.cacheFiles] },
 		vm: vm === null ? null : { sandboxId: vm.sandboxId, state: vm.state, pid: vm.pid },
 	};

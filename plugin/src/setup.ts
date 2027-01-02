@@ -46,24 +46,58 @@ async function exists(p: string): Promise<boolean> {
 	}
 }
 
+const STAGE_CONCURRENCY = 24;
+
+interface StageLimit {
+	active: number;
+	waiters: Array<() => void>;
+}
+
+async function withStageSlot<T>(limit: StageLimit, fn: () => Promise<T>): Promise<T> {
+	if (limit.active >= STAGE_CONCURRENCY) {
+		await new Promise<void>(resolve => limit.waiters.push(resolve));
+	} else {
+		limit.active++;
+	}
+	try {
+		return await fn();
+	} finally {
+		const next = limit.waiters.shift();
+		if (next !== undefined) next();
+		else limit.active--;
+	}
+}
+
 /**
  * Copies `src` to `dest`, resolving symlinks: a symlinked file or directory ships as its contents. File modes
  * survive, so an executable skill script stays executable. A directory already being copied
  * further up (a symlink cycle) and anything that is neither a regular file nor a directory are left out. Returns
  * whether `src` was staged.
  */
-async function stageTree(src: string, dest: string, ancestors: readonly string[] = []): Promise<boolean> {
-	const st = await stat(src).catch(() => undefined);
-	if (st?.isFile()) {
-		await mkdir(dirname(dest), { recursive: true });
-		await copyFile(src, dest);
-		return true;
-	}
-	if (!st?.isDirectory()) return false;
-	const real = await realpath(src);
-	if (ancestors.includes(real)) return false;
-	await mkdir(dest, { recursive: true });
-	for (const name of await readdir(src)) await stageTree(join(src, name), join(dest, name), [...ancestors, real]);
+async function stageTree(
+	src: string,
+	dest: string,
+	ancestors: readonly string[] = [],
+	limit: StageLimit = { active: 0, waiters: [] },
+): Promise<boolean> {
+	const kind = await withStageSlot(limit, async () => {
+		const st = await stat(src).catch(() => undefined);
+		if (st?.isFile()) {
+			await mkdir(dirname(dest), { recursive: true });
+			await copyFile(src, dest);
+			return "file" as const;
+		}
+		if (!st?.isDirectory()) return "skip" as const;
+		const real = await realpath(src);
+		if (ancestors.includes(real)) return "skip" as const;
+		await mkdir(dest, { recursive: true });
+		const names = await readdir(src);
+		return { real, names };
+	});
+	if (kind === "file") return true;
+	if (kind === "skip") return false;
+	const nextAncestors = [...ancestors, kind.real];
+	await Promise.all(kind.names.map(name => stageTree(join(src, name), join(dest, name), nextAncestors, limit)));
 	return true;
 }
 

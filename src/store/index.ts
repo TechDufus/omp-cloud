@@ -200,13 +200,27 @@ export class Store {
 	private readonly liveTexts = new Map<string, { turn: number; message: number; text: string }>();
 	/** Creates in progress, by owner and `Idempotency-Key`. */
 	private readonly creating = new Set<string>();
+	/** Immutable threadId -> owner cache so global SSE & VM listings avoid per-event SQL queries. */
+	private readonly ownerCache = new Map<string, string>();
+	/** Last recorded `touchDevice` timestamp (ms) per device id to skip no-op SQLite UPDATEs within the interval. */
+	private readonly deviceTouchAt = new Map<string, number>();
+	private readonly stmtBeginImmediate: ReturnType<Database["query"]>;
+	private readonly stmtCommit: ReturnType<Database["query"]>;
+	private readonly stmtRollback: ReturnType<Database["query"]>;
+	private readonly stmtLiveExists: ReturnType<Database["query"]>;
 
 	private constructor(
 		private readonly db: Database,
 		private readonly threadsDir: string,
 		private readonly now: () => Date,
 		private readonly service: string,
-	) {}
+		private readonly migrating: boolean,
+	) {
+		this.stmtBeginImmediate = db.query("BEGIN IMMEDIATE");
+		this.stmtCommit = db.query("COMMIT");
+		this.stmtRollback = db.query("ROLLBACK");
+		this.stmtLiveExists = db.query("SELECT 1 AS one FROM threads WHERE id = ? AND deleted_at IS NULL");
+	}
 
 	/** Opens `<dataDir>/omp-cloud.db` (WAL, foreign keys on, busy timeout), migrating the schema via `PRAGMA user_version` unless `options.migrate` is false. */
 	static open(options: StoreOptions): Store {
@@ -222,6 +236,10 @@ export class Store {
 		try {
 			db.run(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
 			if (migrating) db.run("PRAGMA journal_mode = WAL");
+			db.run("PRAGMA synchronous = NORMAL");
+			db.run("PRAGMA cache_size = -64000");
+			db.run("PRAGMA temp_store = MEMORY");
+			db.run("PRAGMA mmap_size = 268435456");
 			db.run("PRAGMA foreign_keys = ON");
 			if (migrating) migrate(db);
 			else {
@@ -232,10 +250,17 @@ export class Store {
 			db.close();
 			throw err;
 		}
-		return new Store(db, threadsDir, options.now ?? (() => new Date()), serviceId(db));
+		return new Store(db, threadsDir, options.now ?? (() => new Date()), serviceId(db), migrating);
 	}
 
 	close(): void {
+		if (this.migrating) {
+			try {
+				this.db.run("PRAGMA optimize");
+			} catch {
+				// Best-effort on close (e.g., read-only handle).
+			}
+		}
 		this.db.close();
 	}
 
@@ -377,12 +402,15 @@ export class Store {
 			params.push(filter.since);
 		}
 		const matching = where.join(" AND ");
-		const total = this.db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM threads WHERE ${matching}`).get(...params)?.n ?? 0;
 		const paged = after === null ? matching : `${matching} AND (last_activity_at, id) < (?, ?)`;
 		const pageParams = after === null ? params : [...params, after.lastActivityAt, after.id];
 		const rows = this.db
 			.query<ThreadRow, SQLQueryBindings[]>(`SELECT * FROM threads WHERE ${paged} ORDER BY last_activity_at DESC, id DESC LIMIT ?`)
 			.all(...pageParams, limit + 1);
+		const total =
+			after === null && rows.length <= limit
+				? rows.length
+				: (this.db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM threads WHERE ${matching}`).get(...params)?.n ?? 0);
 		const threads = rows.slice(0, limit).map(threadFromRow);
 		const last = threads.at(-1);
 		const next = rows.length > limit && last !== undefined ? { lastActivityAt: last.lastActivityAt, id: last.id } : null;
@@ -427,28 +455,281 @@ export class Store {
 	/** Throws "thread_not_found". */
 	threadStats(threadId: string): ThreadStats {
 		const thread = this.liveThreadRow(threadId);
-		const counts = this.db
-			.query<{ turns: number; queued: number }, [string]>(
-				"SELECT count(*) AS turns, coalesce(sum(state = 'queued'), 0) AS queued FROM turns WHERE thread_id = ?",
+		const agg = this.db
+			.query<
+				{
+					turns: number;
+					queued: number;
+					input: number;
+					output: number;
+					cache_read: number;
+					cache_write: number;
+					cost: number;
+					requests: number;
+					tools: number;
+					work_ms: number;
+					latest_id: number | null;
+					result_id: number | null;
+				},
+				[string]
+			>(
+				`SELECT
+					count(*) AS turns,
+					coalesce(sum(state = 'queued'), 0) AS queued,
+					coalesce(sum(json_extract(usage, '$.inputTokens')), 0) AS input,
+					coalesce(sum(json_extract(usage, '$.outputTokens')), 0) AS output,
+					coalesce(sum(json_extract(usage, '$.cacheReadTokens')), 0) AS cache_read,
+					coalesce(sum(json_extract(usage, '$.cacheWriteTokens')), 0) AS cache_write,
+					coalesce(sum(json_extract(usage, '$.cost')), 0) AS cost,
+					coalesce(sum(requests), 0) AS requests,
+					coalesce(sum(tools), 0) AS tools,
+					coalesce(sum(CASE WHEN state IN ('done', 'failed') AND started_at IS NOT NULL AND completed_at IS NOT NULL
+						THEN round((julianday(completed_at) - julianday(started_at)) * 86400000) END), 0) AS work_ms,
+					max(CASE WHEN state IN ('done', 'failed') THEN id END) AS latest_id,
+					max(CASE WHEN head != '' THEN id END) AS result_id
+				FROM turns WHERE thread_id = ?`,
 			)
 			.get(threadId);
-		const latest = this.db
-			.query<TurnRow, [string]>(
-				"SELECT * FROM turns WHERE thread_id = ? AND state IN ('done', 'failed') ORDER BY id DESC LIMIT 1",
+		const latestRow = agg?.latest_id != null ? this.turnRow(threadId, agg.latest_id) : null;
+		const resultRow =
+			agg?.result_id != null
+				? agg.result_id === agg.latest_id
+					? latestRow
+					: this.turnRow(threadId, agg.result_id)
+				: null;
+		const recent = this.db
+			.query<{ id: number; cost: number; context_tokens: number | null }, [string]>(
+				`SELECT id, coalesce(json_extract(usage, '$.cost'), 0) AS cost, context_tokens FROM turns
+				WHERE thread_id = ? AND state IN ('done', 'failed') ORDER BY id DESC LIMIT 12`,
 			)
-			.get(threadId);
-		const result = this.db
-			.query<TurnRow, [string]>("SELECT * FROM turns WHERE thread_id = ? AND head != '' ORDER BY id DESC LIMIT 1")
-			.get(threadId);
+			.all(threadId);
+		const active = thread.phase === "working" || thread.phase === "waiting";
 		return {
-			turns: counts?.turns ?? 0,
-			queued: counts?.queued ?? 0,
-			latest: latest === null ? null : this.turnOf(latest),
-			resultTurn: result === null ? null : this.turnOf(result),
-			pending: this.pendingQuestion(threadId),
-			metrics: this.threadMetrics(thread),
-			activity: this.threadActivity(threadId),
+			turns: agg?.turns ?? 0,
+			queued: agg?.queued ?? 0,
+			latest: latestRow === null ? null : turnFromRow(latestRow, []),
+			resultTurn: resultRow === null ? null : turnFromRow(resultRow, []),
+			pending: thread.phase === "waiting" ? this.pendingQuestion(threadId) : null,
+			metrics: {
+				usage: {
+					inputTokens: agg?.input ?? 0,
+					outputTokens: agg?.output ?? 0,
+					cacheReadTokens: agg?.cache_read ?? 0,
+					cacheWriteTokens: agg?.cache_write ?? 0,
+					cost: agg?.cost ?? 0,
+				},
+				requests: agg?.requests ?? 0,
+				tools: agg?.tools ?? 0,
+				workMs: agg?.work_ms ?? 0,
+				context: threadContextFromRow(thread),
+				turns: recent.reverse().map((turn) => ({ n: turn.id, cost: turn.cost, contextTokens: turn.context_tokens })),
+			},
+			activity: active ? this.threadActivity(threadId) : null,
 		};
+	}
+
+	/** Batched stats for a page of live threads in 3-5 queries total instead of ~10N. */
+	threadStatsBatch(threads: readonly Thread[]): Map<string, ThreadStats> {
+		const out = new Map<string, ThreadStats>();
+		if (threads.length === 0) return out;
+		const ids = threads.map((t) => t.id);
+		const placeholders = ids.map(() => "?").join(", ");
+
+		type AggRow = {
+			thread_id: string;
+			turns: number;
+			queued: number;
+			input: number;
+			output: number;
+			cache_read: number;
+			cache_write: number;
+			cost: number;
+			requests: number;
+			tools: number;
+			work_ms: number;
+			latest_id: number | null;
+			result_id: number | null;
+		};
+		const aggRows = this.db
+			.query<AggRow, SQLQueryBindings[]>(
+				`SELECT
+					thread_id,
+					count(*) AS turns,
+					coalesce(sum(state = 'queued'), 0) AS queued,
+					coalesce(sum(json_extract(usage, '$.inputTokens')), 0) AS input,
+					coalesce(sum(json_extract(usage, '$.outputTokens')), 0) AS output,
+					coalesce(sum(json_extract(usage, '$.cacheReadTokens')), 0) AS cache_read,
+					coalesce(sum(json_extract(usage, '$.cacheWriteTokens')), 0) AS cache_write,
+					coalesce(sum(json_extract(usage, '$.cost')), 0) AS cost,
+					coalesce(sum(requests), 0) AS requests,
+					coalesce(sum(tools), 0) AS tools,
+					coalesce(sum(CASE WHEN state IN ('done', 'failed') AND started_at IS NOT NULL AND completed_at IS NOT NULL
+						THEN round((julianday(completed_at) - julianday(started_at)) * 86400000) END), 0) AS work_ms,
+					max(CASE WHEN state IN ('done', 'failed') THEN id END) AS latest_id,
+					max(CASE WHEN head != '' THEN id END) AS result_id
+				FROM turns WHERE thread_id IN (${placeholders}) GROUP BY thread_id`,
+			)
+			.all(...ids);
+		const aggByThread = new Map<string, AggRow>();
+		const turnPairs: [string, number][] = [];
+		for (const row of aggRows) {
+			aggByThread.set(row.thread_id, row);
+			if (row.latest_id !== null) turnPairs.push([row.thread_id, row.latest_id]);
+			if (row.result_id !== null && row.result_id !== row.latest_id) turnPairs.push([row.thread_id, row.result_id]);
+		}
+
+		// Fetch only the needed latest/result turn rows via PK lookup.
+		const neededTurns = new Map<string, Turn>();
+		if (turnPairs.length > 0) {
+			const valueSlots = turnPairs.map(() => "(?, ?)").join(", ");
+			const flatParams: SQLQueryBindings[] = [];
+			for (const [tid, id] of turnPairs) flatParams.push(tid, id);
+			const rows = this.db
+				.query<TurnRow, SQLQueryBindings[]>(`SELECT * FROM turns WHERE (thread_id, id) IN (VALUES ${valueSlots})`)
+				.all(...flatParams);
+			for (const row of rows) neededTurns.set(`${row.thread_id}:${row.id}`, turnFromRow(row, []));
+		}
+
+		// Fetch up to 12 recent done/failed turns per thread in one window query.
+		const recentRows = this.db
+			.query<{ thread_id: string; id: number; cost: number; context_tokens: number | null }, SQLQueryBindings[]>(
+				`SELECT thread_id, id, cost, context_tokens FROM (
+					SELECT thread_id, id, coalesce(json_extract(usage, '$.cost'), 0) AS cost, context_tokens,
+						ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY id DESC) AS rn
+					FROM turns WHERE thread_id IN (${placeholders}) AND state IN ('done', 'failed')
+				) WHERE rn <= 12 ORDER BY thread_id, id ASC`,
+			)
+			.all(...ids);
+		const recentByThread = new Map<string, { n: number; cost: number; contextTokens: number | null }[]>();
+		for (const r of recentRows) {
+			let list = recentByThread.get(r.thread_id);
+			if (list === undefined) {
+				list = [];
+				recentByThread.set(r.thread_id, list);
+			}
+			list.push({ n: r.id, cost: r.cost, contextTokens: r.context_tokens });
+		}
+
+		// Only query pending questions for waiting threads and activity for active threads.
+		for (const thread of threads) {
+			const agg = aggByThread.get(thread.id);
+			const latest = agg?.latest_id != null ? (neededTurns.get(`${thread.id}:${agg.latest_id}`) ?? null) : null;
+			const resultTurn = agg?.result_id != null ? (neededTurns.get(`${thread.id}:${agg.result_id}`) ?? null) : null;
+			const active = thread.phase === "working" || thread.phase === "waiting";
+			out.set(thread.id, {
+				turns: agg?.turns ?? 0,
+				queued: agg?.queued ?? 0,
+				latest,
+				resultTurn,
+				pending: thread.phase === "waiting" ? this.pendingQuestion(thread.id) : null,
+				metrics: {
+					usage: {
+						inputTokens: agg?.input ?? 0,
+						outputTokens: agg?.output ?? 0,
+						cacheReadTokens: agg?.cache_read ?? 0,
+						cacheWriteTokens: agg?.cache_write ?? 0,
+						cost: agg?.cost ?? 0,
+					},
+					requests: agg?.requests ?? 0,
+					tools: agg?.tools ?? 0,
+					workMs: agg?.work_ms ?? 0,
+					context: thread.context,
+					turns: recentByThread.get(thread.id) ?? [],
+				},
+				activity: active ? this.threadActivity(thread.id) : null,
+			});
+		}
+		return out;
+	}
+
+	/** Computes ThreadStats from an already-fetched `turns` list (zero redundant turn/question queries for detail views). */
+	threadStatsFromTurns(thread: Thread, turns: readonly Turn[]): ThreadStats {
+		let queued = 0;
+		let latest: Turn | null = null;
+		let resultTurn: Turn | null = null;
+		let inputTokens = 0;
+		let outputTokens = 0;
+		let cacheReadTokens = 0;
+		let cacheWriteTokens = 0;
+		let cost = 0;
+		let requests = 0;
+		let tools = 0;
+		let workMs = 0;
+		const finished: { n: number; cost: number; contextTokens: number | null }[] = [];
+		let pending: PendingQuestion | null = null;
+
+		for (const t of turns) {
+			if (t.state === "queued") queued += 1;
+			if (t.state === "done" || t.state === "failed") {
+				latest = t;
+				if (t.startedAt !== null && t.completedAt !== null) {
+					workMs += Math.round(Date.parse(t.completedAt) - Date.parse(t.startedAt));
+				}
+				finished.push({ n: t.id, cost: t.usage?.cost ?? 0, contextTokens: t.context?.tokens ?? null });
+			}
+			if (t.head !== "") resultTurn = t;
+			if (t.usage !== null) {
+				inputTokens += t.usage.inputTokens;
+				outputTokens += t.usage.outputTokens;
+				cacheReadTokens += t.usage.cacheReadTokens;
+				cacheWriteTokens += t.usage.cacheWriteTokens;
+				cost += t.usage.cost;
+			}
+			requests += t.requests;
+			tools += t.tools;
+			if (t.state === "running" && pending === null) {
+				const open = t.questions.filter((q) => q.answeredAt === null);
+				if (open.length > 0) {
+					const first = open[0]!;
+					const remaining = open.filter((q) => q.ask === first.ask).length;
+					pending = { turn: t.id, question: first, remaining };
+				}
+			}
+		}
+		const active = thread.phase === "working" || thread.phase === "waiting";
+		return {
+			turns: turns.length,
+			queued,
+			latest,
+			resultTurn,
+			pending,
+			metrics: {
+				usage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost },
+				requests,
+				tools,
+				workMs,
+				context: thread.context,
+				turns: finished.slice(-12),
+			},
+			activity: active ? this.threadActivity(thread.id) : null,
+		};
+	}
+
+	/** The newest recorded result commit head of a thread, or null when no turn recorded one. */
+	resultHead(threadId: string): string | null {
+		return (
+			this.db
+				.query<{ head: string }, [string]>("SELECT head FROM turns WHERE thread_id = ? AND head != '' ORDER BY id DESC LIMIT 1")
+				.get(threadId)?.head ?? null
+		);
+	}
+
+	/** Lightweight `(id, head)` list for every turn of a thread in id order (no replies, no questions). */
+	turnHeads(threadId: string): { id: number; head: string }[] {
+		return this.db
+			.query<{ id: number; head: string }, [string]>("SELECT id, head FROM turns WHERE thread_id = ? ORDER BY id")
+			.all(threadId);
+	}
+
+	/** Recorded total USD cost of one thread's completed turns (single indexed lookup). */
+	threadCost(threadId: string): number {
+		return (
+			this.db
+				.query<{ cost: number }, [string]>(
+					"SELECT coalesce(sum(json_extract(usage, '$.cost')), 0) AS cost FROM turns WHERE thread_id = ? AND usage IS NOT NULL",
+				)
+				.get(threadId)?.cost ?? 0
+		);
 	}
 
 	/** Updates the thread's latest context use. No event, `lastActivityAt` does not move; a no-op for an unknown or deleted thread. */
@@ -518,6 +799,7 @@ export class Store {
 				console.error("thread listener failed in deleted():", err);
 			}
 		}
+		this.ownerCache.delete(threadId);
 		try {
 			await this.removeBlobs(threadId);
 		} catch (err) {
@@ -556,10 +838,27 @@ export class Store {
 	/** In id order, each with its questions in id order. Throws "thread_not_found". */
 	turns(threadId: string): Turn[] {
 		this.liveThreadRow(threadId);
-		return this.db
-			.query<TurnRow, [string]>("SELECT * FROM turns WHERE thread_id = ? ORDER BY id")
-			.all(threadId)
-			.map((row) => this.turnOf(row));
+		const turnRows = this.db.query<TurnRow, [string]>("SELECT * FROM turns WHERE thread_id = ? ORDER BY id").all(threadId);
+		if (turnRows.length === 0) return [];
+		const questionRows = this.db
+			.query<QuestionRow, [string]>("SELECT * FROM questions WHERE thread_id = ? ORDER BY turn_id, id")
+			.all(threadId);
+		const byTurn = new Map<number, Question[]>();
+		for (const qRow of questionRows) {
+			let list = byTurn.get(qRow.turn_id);
+			if (list === undefined) {
+				list = [];
+				byTurn.set(qRow.turn_id, list);
+			}
+			list.push(questionFromRow(qRow));
+		}
+		return turnRows.map((row) => turnFromRow(row, byTurn.get(row.id) ?? []));
+	}
+
+	/** One turn of a live thread by id, with its questions, or null when that turn does not exist. */
+	turn(threadId: string, turnId: number): Turn | null {
+		const row = this.turnRow(threadId, turnId);
+		return row === null ? null : this.turnOf(row);
 	}
 
 	/** Appends a queued turn with the next id. Throws "thread_not_found", "thread_failed", "invalid_text", "thread_full" (MAX_TURNS turns in any state). */
@@ -703,11 +1002,15 @@ export class Store {
 	 * whose `id` was recorded before (a redelivered frame) is not stored again: returns null. Throws "thread_not_found".
 	 */
 	appendIrcEvent(threadId: string, turn: number | null, message: Omit<IrcPayload, "at">): ThreadEvent | null {
-		return this.mutate(threadId, (m) => {
-			if (this.db.query("INSERT OR IGNORE INTO irc_seen (thread_id, id) VALUES (?, ?)").run(threadId, message.id).changes === 0) return null;
-			const payload: IrcPayload = { ...message, at: m.at };
-			return m.emit(IRC_OUT_EVENT, turn, JSON.stringify(payload), MAX_IRC_EVENT_CHARS);
-		});
+		return this.mutate(
+			threadId,
+			(m) => {
+				if (this.db.query("INSERT OR IGNORE INTO irc_seen (thread_id, id) VALUES (?, ?)").run(threadId, message.id).changes === 0) return null;
+				const payload: IrcPayload = { ...message, at: m.at };
+				return m.emit(IRC_OUT_EVENT, turn, JSON.stringify(payload), MAX_IRC_EVENT_CHARS);
+			},
+			{ settle: false },
+		);
 	}
 
 	/** Runner side: the messages sent into running turn `turnId` that omp has not been handed yet, oldest first. Throws "thread_not_found". */
@@ -811,11 +1114,15 @@ export class Store {
 
 	/** Records that the runner handed the running turn's text to omp (`promptSentAt` = now); no event. Throws "thread_not_found", "turn_not_running". */
 	markPromptSent(threadId: string, turnId: number): void {
-		this.mutate(threadId, (m) => {
-			const turn = this.turnRow(threadId, turnId);
-			if (turn === null || turn.state !== "running") throw new StoreError("turn_not_running", "the turn is not running");
-			this.db.query("UPDATE turns SET prompt_sent_at = ? WHERE thread_id = ? AND id = ?").run(m.at, threadId, turnId);
-		});
+		this.mutate(
+			threadId,
+			(m) => {
+				const turn = this.turnRow(threadId, turnId);
+				if (turn === null || turn.state !== "running") throw new StoreError("turn_not_running", "the turn is not running");
+				this.db.query("UPDATE turns SET prompt_sent_at = ? WHERE thread_id = ? AND id = ?").run(m.at, threadId, turnId);
+			},
+			{ settle: false },
+		);
 	}
 
 	/** After omp or the VM was lost: the running turn goes back to queued (startedAt and promptSentAt cleared, its questions deleted); a stopRequested one ends `failed` instead. Returns how many it requeued. */
@@ -922,10 +1229,38 @@ export class Store {
 
 	/** A progress event from the runner. kind must match /^[a-z][a-z0-9_]{0,31}$/ ("invalid_event"); text cut to MAX_EVENT_TEXT_CHARS (to MAX_STRUCTURED_EVENT_CHARS for a kind in STRUCTURED_EVENT_KINDS). Throws "thread_not_found". */
 	appendEvent(threadId: string, kind: string, text: string, turn: number | null): ThreadEvent {
-		return this.mutate(threadId, (m) => {
-			if (!EVENT_KIND_PATTERN.test(kind)) throw new StoreError("invalid_event", "invalid event kind");
-			return m.emit(kind, turn, text, STRUCTURED_EVENT_KINDS.includes(kind) ? MAX_STRUCTURED_EVENT_CHARS : MAX_EVENT_TEXT_CHARS);
-		});
+		return this.mutate(
+			threadId,
+			(m) => {
+				if (!EVENT_KIND_PATTERN.test(kind)) throw new StoreError("invalid_event", "invalid event kind");
+				return m.emit(kind, turn, text, STRUCTURED_EVENT_KINDS.includes(kind) ? MAX_STRUCTURED_EVENT_CHARS : MAX_EVENT_TEXT_CHARS);
+			},
+			{ settle: false },
+		);
+	}
+
+	/** Appends several progress events for one thread in a single transaction. Throws "thread_not_found" or "invalid_event". */
+	appendEvents(threadId: string, items: readonly { kind: string; text: string; turn: number | null }[]): ThreadEvent[] {
+		if (items.length === 0) return [];
+		return this.mutate(
+			threadId,
+			(m) => {
+				const out: ThreadEvent[] = [];
+				for (const item of items) {
+					if (!EVENT_KIND_PATTERN.test(item.kind)) throw new StoreError("invalid_event", "invalid event kind");
+					out.push(
+						m.emit(
+							item.kind,
+							item.turn,
+							item.text,
+							STRUCTURED_EVENT_KINDS.includes(item.kind) ? MAX_STRUCTURED_EVENT_CHARS : MAX_EVENT_TEXT_CHARS,
+						),
+					);
+				}
+				return out;
+			},
+			{ settle: false },
+		);
 	}
 
 	/** Events with seq > after, ascending, at most limit; [] for an unknown thread. */
@@ -935,6 +1270,24 @@ export class Store {
 				"SELECT * FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?",
 			)
 			.all(threadId, after, limit)
+			.map(eventFromRow);
+	}
+
+	/** Events with seq > after matching optional `kinds` and `turn`, ascending, at most `limit`. */
+	eventsFiltered(threadId: string, after: number, limit: number, kinds: readonly string[], turn: number | null): ThreadEvent[] {
+		const where = ["thread_id = ?", "seq > ?"];
+		const params: SQLQueryBindings[] = [threadId, after];
+		if (turn !== null) {
+			where.push("turn_id = ?");
+			params.push(turn);
+		}
+		if (kinds.length > 0) {
+			where.push(`kind IN (${kinds.map(() => "?").join(", ")})`);
+			params.push(...kinds);
+		}
+		return this.db
+			.query<EventRow, SQLQueryBindings[]>(`SELECT * FROM events WHERE ${where.join(" AND ")} ORDER BY seq LIMIT ?`)
+			.all(...params, limit)
 			.map(eventFromRow);
 	}
 
@@ -1008,9 +1361,23 @@ export class Store {
 
 	/** The owner's recorded usage of turns completed at or after `sinceIso` (an ISO 8601 instant; string order is time order), summed in total, per thread and per UTC day. Turns without usage are not counted. */
 	spend(owner: string, sinceIso: string): Spend {
-		const threads = this.db
-			.query<{ thread: string; title: string; name: string; turns: number; input: number; output: number; cache_read: number; cache_write: number; cost: number }, [string, string]>(
-				`SELECT t.thread_id AS thread, th.title AS title, th.name AS name, count(*) AS turns,
+		const rows = this.db
+			.query<
+				{
+					thread: string;
+					title: string;
+					name: string;
+					day: string;
+					turns: number;
+					input: number;
+					output: number;
+					cache_read: number;
+					cache_write: number;
+					cost: number;
+				},
+				[string, string]
+			>(
+				`SELECT t.thread_id AS thread, th.title AS title, th.name AS name, substr(t.completed_at, 1, 10) AS day, count(*) AS turns,
 					coalesce(sum(json_extract(t.usage, '$.inputTokens')), 0) AS input,
 					coalesce(sum(json_extract(t.usage, '$.outputTokens')), 0) AS output,
 					coalesce(sum(json_extract(t.usage, '$.cacheReadTokens')), 0) AS cache_read,
@@ -1018,26 +1385,32 @@ export class Store {
 					coalesce(sum(json_extract(t.usage, '$.cost')), 0) AS cost
 				FROM turns t JOIN threads th ON th.id = t.thread_id
 				WHERE th.owner = ? AND t.usage IS NOT NULL AND t.completed_at >= ?
-				GROUP BY t.thread_id ORDER BY cost DESC, t.thread_id`,
-			)
-			.all(owner, sinceIso);
-		const days = this.db
-			.query<{ day: string; cost: number }, [string, string]>(
-				`SELECT substr(t.completed_at, 1, 10) AS day, coalesce(sum(json_extract(t.usage, '$.cost')), 0) AS cost
-				FROM turns t JOIN threads th ON th.id = t.thread_id
-				WHERE th.owner = ? AND t.usage IS NOT NULL AND t.completed_at >= ?
-				GROUP BY day ORDER BY day`,
+				GROUP BY t.thread_id, day`,
 			)
 			.all(owner, sinceIso);
 		const total: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 };
-		for (const row of threads) {
+		const byThread = new Map<string, { thread: string; title: string; name: string; cost: number; turns: number }>();
+		const byDay = new Map<string, number>();
+		for (const row of rows) {
 			total.inputTokens += row.input;
 			total.outputTokens += row.output;
 			total.cacheReadTokens += row.cache_read;
 			total.cacheWriteTokens += row.cache_write;
 			total.cost += row.cost;
+			const existing = byThread.get(row.thread);
+			if (existing === undefined) {
+				byThread.set(row.thread, { thread: row.thread, title: row.title, name: row.name, cost: row.cost, turns: row.turns });
+			} else {
+				existing.cost += row.cost;
+				existing.turns += row.turns;
+			}
+			byDay.set(row.day, (byDay.get(row.day) ?? 0) + row.cost);
 		}
-		return { total, threads: threads.map(({ thread, title, name, cost, turns }) => ({ thread, title, name, cost, turns })), days };
+		const threads = [...byThread.values()].sort((a, b) => (b.cost !== a.cost ? b.cost - a.cost : a.thread.localeCompare(b.thread)));
+		const days = [...byDay.entries()]
+			.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+			.map(([day, cost]) => ({ day, cost }));
+		return { total, threads, days };
 	}
 
 	// ---- runner records
@@ -1122,8 +1495,9 @@ export class Store {
 	workThreadIds(): string[] {
 		return this.db
 			.query<{ id: string }, []>(
-				`SELECT id FROM threads t WHERE deleted_at IS NULL AND error IS NULL
-				AND EXISTS (SELECT 1 FROM turns WHERE thread_id = t.id AND state IN ('queued', 'running'))
+				`SELECT id FROM threads
+				WHERE id IN (SELECT thread_id FROM turns WHERE state IN ('queued', 'running'))
+				AND deleted_at IS NULL AND error IS NULL
 				ORDER BY created_at, id`,
 			)
 			.all()
@@ -1132,7 +1506,17 @@ export class Store {
 
 	/** The owner of a thread, also when deleted; null when unknown. */
 	threadOwner(threadId: string): string | null {
-		return this.threadRowAny(threadId)?.owner ?? null;
+		const cached = this.ownerCache.get(threadId);
+		if (cached !== undefined) return cached;
+		const owner = this.db.query<{ owner: string }, [string]>("SELECT owner FROM threads WHERE id = ?").get(threadId)?.owner ?? null;
+		if (owner !== null) {
+			if (this.ownerCache.size >= 4096) {
+				const oldest = this.ownerCache.keys().next().value;
+				if (oldest !== undefined) this.ownerCache.delete(oldest);
+			}
+			this.ownerCache.set(threadId, owner);
+		}
+		return owner;
 	}
 
 	// ---- settings
@@ -1486,12 +1870,16 @@ export class Store {
 	 */
 	touchDevice(id: string, address: string | null, minIntervalMs: number): void {
 		const now = this.now();
-		this.db
+		const nowMs = now.getTime();
+		const lastMs = this.deviceTouchAt.get(id);
+		if (minIntervalMs > 0 && lastMs !== undefined && nowMs >= lastMs && nowMs - lastMs < minIntervalMs) return;
+		const changed = this.db
 			.query(
 				`UPDATE devices SET last_seen_at = ?, last_seen_address = ?
 				WHERE id = ? AND revoked_at IS NULL AND (last_seen_at IS NULL OR last_seen_at <= ?)`,
 			)
-			.run(now.toISOString(), address, id, new Date(now.getTime() - minIntervalMs).toISOString());
+			.run(now.toISOString(), address, id, new Date(nowMs - minIntervalMs).toISOString()).changes;
+		if (changed > 0) this.deviceTouchAt.set(id, nowMs);
 	}
 
 	/**
@@ -1507,6 +1895,7 @@ export class Store {
 					.get(id, owner);
 				if (row === null) return null;
 				this.db.query("UPDATE devices SET revoked_at = ? WHERE id = ?").run(at, id);
+				this.deviceTouchAt.delete(id);
 				const running = this.db
 					.query<{ id: string }, [string]>(
 						`SELECT t.id FROM threads t JOIN turns u ON u.thread_id = t.id AND u.id = 1
@@ -1538,16 +1927,25 @@ export class Store {
 	 * then settles the thread's phase and last activity after the body. Listeners hear the body's events only after the
 	 * commit; a throw rolls everything back and notifies nobody.
 	 */
-	private mutate<T>(threadId: string, body: (m: Mutation) => T, options?: { create: boolean }): T {
+	private mutate<T>(threadId: string, body: (m: Mutation) => T, options?: { create?: boolean; settle?: boolean }): T {
 		const m = new Mutation(this.db, threadId, this.now().toISOString());
-		const result = this.db
-			.transaction(() => {
-				if (!options?.create) this.liveThreadRow(threadId);
-				const value = body(m);
-				this.settle(threadId);
-				return value;
-			})
-			.immediate();
+		this.stmtBeginImmediate.run();
+		let result: T;
+		try {
+			if (!options?.create) {
+				if (this.stmtLiveExists.get(threadId) === null) throw new StoreError("thread_not_found", "thread not found");
+			}
+			result = body(m);
+			if (options?.settle !== false) this.settle(threadId);
+			this.stmtCommit.run();
+		} catch (err) {
+			try {
+				this.stmtRollback.run();
+			} catch {
+				// Already rolled back by SQLite on constraint/busy failure.
+			}
+			throw err;
+		}
 		for (const event of m.events) this.notify(threadId, event);
 		return result;
 	}
@@ -1670,48 +2068,6 @@ export class Store {
 			m.emit("question_expired", turnId, `question ${id} expired: ${by}`);
 		}
 		return open.length;
-	}
-
-	/** The sums and series a thread summary shows, from aggregate queries over the thread's turns. */
-	private threadMetrics(thread: ThreadRow): ThreadMetrics {
-		const sums = this.db
-			.query<
-				{ input: number; output: number; cache_read: number; cache_write: number; cost: number; requests: number; tools: number; work_ms: number },
-				[string]
-			>(
-				`SELECT
-					coalesce(sum(json_extract(usage, '$.inputTokens')), 0) AS input,
-					coalesce(sum(json_extract(usage, '$.outputTokens')), 0) AS output,
-					coalesce(sum(json_extract(usage, '$.cacheReadTokens')), 0) AS cache_read,
-					coalesce(sum(json_extract(usage, '$.cacheWriteTokens')), 0) AS cache_write,
-					coalesce(sum(json_extract(usage, '$.cost')), 0) AS cost,
-					coalesce(sum(requests), 0) AS requests,
-					coalesce(sum(tools), 0) AS tools,
-					coalesce(sum(CASE WHEN state IN ('done', 'failed') AND started_at IS NOT NULL AND completed_at IS NOT NULL
-						THEN round((julianday(completed_at) - julianday(started_at)) * 86400000) END), 0) AS work_ms
-				FROM turns WHERE thread_id = ?`,
-			)
-			.get(thread.id);
-		const recent = this.db
-			.query<{ id: number; cost: number; context_tokens: number | null }, [string]>(
-				`SELECT id, coalesce(json_extract(usage, '$.cost'), 0) AS cost, context_tokens FROM turns
-				WHERE thread_id = ? AND state IN ('done', 'failed') ORDER BY id DESC LIMIT 12`,
-			)
-			.all(thread.id);
-		return {
-			usage: {
-				inputTokens: sums?.input ?? 0,
-				outputTokens: sums?.output ?? 0,
-				cacheReadTokens: sums?.cache_read ?? 0,
-				cacheWriteTokens: sums?.cache_write ?? 0,
-				cost: sums?.cost ?? 0,
-			},
-			requests: sums?.requests ?? 0,
-			tools: sums?.tools ?? 0,
-			workMs: sums?.work_ms ?? 0,
-			context: threadContextFromRow(thread),
-			turns: recent.reverse().map((turn) => ({ n: turn.id, cost: turn.cost, contextTokens: turn.context_tokens })),
-		};
 	}
 
 	/** The running turn's latest `tool` or `assistant` event. */

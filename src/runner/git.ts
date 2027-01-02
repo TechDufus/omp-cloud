@@ -41,7 +41,8 @@ export async function restoreRepo(
 		["tag.gpgsign", "false"],
 	];
 	if (input.remoteURL !== "") settings.push(["remote.origin.url", input.remoteURL]);
-	for (const [key, value] of settings) await exec(`git -C ${ws} config ${key} ${shellQuote(value)}`);
+	// Coalesce all git config writes into one VM exec round-trip instead of 4-5 sequential RPCs.
+	await exec(settings.map(([key, value]) => `git -C ${ws} config ${key} ${shellQuote(value)}`).join(" && "));
 }
 
 /**

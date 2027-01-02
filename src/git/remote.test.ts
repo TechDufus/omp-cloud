@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { normalizeRemote, remoteHostOf } from "./remote";
+import { normalizeRemote, remoteHostOf, remoteKeyOf } from "./remote";
 
 const HOSTS = ["github.com", "git.example.test:8443"];
 
@@ -12,6 +12,9 @@ describe("remoteHostOf", () => {
 		["http://127.0.0.1:8080/a.git", "127.0.0.1:8080"],
 		["ssh://git@github.com/acme/app.git", "github.com"],
 		["ssh://git@github.com:2222/acme/app.git", "github.com"],
+		["ssh://git@GitHub.com/acme/app.git", "github.com"],
+		["git+ssh://git@GitHub.com:2222/acme/app.git", "github.com"],
+		["ssh+git://git@GITHUB.COM/acme/app.git", "github.com"],
 		["git@github.com:acme/app.git", "github.com"],
 		["github.com:acme/app.git", "github.com"],
 		["GitHub.com:acme/app.git", "github.com"],
@@ -33,6 +36,10 @@ describe("normalizeRemote", () => {
 		["ssh://git@github.com/acme/app.git", "https://github.com/acme/app.git"],
 		["ssh://git@github.com:2222/acme/app.git", "https://github.com/acme/app.git"],
 		["git+ssh://git@github.com/acme/app.git", "https://github.com/acme/app.git"],
+		["ssh://git@GitHub.com/Acme/App.git", "https://github.com/Acme/App.git"],
+		["git+ssh://git@GitHub.com:2222/acme/app.git", "https://github.com/acme/app.git"],
+		["ssh+git://git@GITHUB.COM/acme/app.git", "https://github.com/acme/app.git"],
+		["GitHub.com:acme/app.git", "https://github.com/acme/app.git"],
 	])("the ssh form %p of a configured host is %p", (remote, want) => {
 		expect(normalizeRemote(remote, HOSTS)).toBe(want);
 	});
@@ -64,5 +71,16 @@ describe("normalizeRemote", () => {
 			const once = normalizeRemote(remote, HOSTS);
 			expect(normalizeRemote(once, HOSTS)).toBe(once);
 		}
+	});
+});
+
+describe("remoteKeyOf", () => {
+	test.each([
+		["ssh://git@GitHub.com/Acme/App.git", "github.com/acme/app"],
+		["git+ssh://git@GitHub.com:2222/acme/app.git", "github.com/acme/app"],
+		["GitHub.com:Acme/App.git", "github.com/acme/app"],
+		["https://GitHub.com/Acme/App.git", "github.com/acme/app"],
+	])("%p has the key %p", (remote, key) => {
+		expect(remoteKeyOf(remote)).toBe(key);
 	});
 });

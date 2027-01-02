@@ -1642,7 +1642,6 @@ function updateNode(d: UpdateCard, b: Build): UiNode {
  * has. Reading it follows the ledgers.
  */
 function threadSignature(d: ThreadCard): string {
-	LIVE_AGENTS.version();
 	QUESTIONS.version();
 	AGENT_IDS.version();
 	if (d.kind === "update") return "";
@@ -1652,7 +1651,7 @@ function threadSignature(d: ThreadCard): string {
 			return `${JSON.stringify(QUESTIONS.get(d.thread, d.turn, d.questionId) ?? null)}|${agent}`;
 		case "launch": {
 			const { state, turn } = launchState(d);
-			return `${state}:${turn}|${agent}|${JSON.stringify([LIVE_AGENTS.progress(d.thread) ?? null, LIVE_AGENTS.children(d.thread)])}`;
+			return `${state}:${turn}|${agent}|${LIVE_AGENTS.versionOf(d.thread)}`;
 		}
 		case "turn":
 			return agent;

@@ -6,10 +6,11 @@ export interface SearchInputProps {
 	onChange: (value: string) => void;
 	placeholder?: string;
 	width?: number;
+	"aria-label"?: string;
 }
 
 /** Text filter with a leading search glyph. */
-export function SearchInput({ value, onChange, placeholder = "Filter…", width }: SearchInputProps) {
+export function SearchInput({ value, onChange, placeholder = "Filter…", width, "aria-label": ariaLabel }: SearchInputProps) {
 	return (
 		<label className="search">
 			<Search size={14} />
@@ -18,6 +19,7 @@ export function SearchInput({ value, onChange, placeholder = "Filter…", width 
 				type="search"
 				value={value}
 				placeholder={placeholder}
+				aria-label={ariaLabel}
 				onChange={e => onChange(e.target.value)}
 				style={width !== undefined ? { width } : undefined}
 			/>

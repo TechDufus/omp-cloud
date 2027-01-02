@@ -94,13 +94,13 @@ export function OverviewPage({ active }: PageProps) {
 	const [range, setRange] = useState<SpendRange>("30d");
 	const meta = rangeMeta(range);
 
-	const threads = useQuery(["overview", "threads"], () => listThreads(), { enabled: active, live: true });
-	const vms = useQuery(["overview", "vms"], () => getVms(), { enabled: active, refetchMs: VMS_POLL_MS });
-	const capacity = useQuery(["overview", "capacity"], () => getCapacity(), { enabled: active, refetchMs: VMS_POLL_MS });
+	const threads = useQuery(["threads"], signal => listThreads(signal), { enabled: active, live: true });
+	const vms = useQuery(["vms"], signal => getVms(signal), { enabled: active, refetchMs: VMS_POLL_MS });
+	const capacity = useQuery(["capacity"], signal => getCapacity(signal), { enabled: active, refetchMs: VMS_POLL_MS });
 	const usage = useQuery(
 		["overview", "usage", range],
-		() => getUsage(new Date(bucketAxis(range, [])[0] ?? Date.now()).toISOString()),
-		{ enabled: active, live: true },
+		signal => getUsage(new Date(bucketAxis(range, [])[0] ?? Date.now()).toISOString(), signal),
+		{ enabled: active, live: { kinds: ["turn_done", "turn_failed"] } },
 	);
 
 	// Days are UTC midnights, like the service's `usage.days`; recomputed per response so a new day extends the axis.

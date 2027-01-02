@@ -108,14 +108,14 @@ export function parseListQuery(params: URLSearchParams): ListQuery {
 	return { filter, limit, after: before === undefined ? null : decodeCursor(before) };
 }
 
-/** The answer of `GET /api/v1/threads`: `{threads, next, total}`; `summarize` renders one thread. */
+/** The answer of `GET /api/v1/threads`: `{threads, next, total}`; `summarize` renders a page of threads. */
 export function threadListBody(
 	store: Store,
 	owner: string,
 	params: URLSearchParams,
-	summarize: (thread: Thread) => ThreadSummaryView,
+	summarize: (threads: readonly Thread[]) => ThreadSummaryView[],
 ): { threads: ThreadSummaryView[]; next: string | null; total: number } {
 	const query = parseListQuery(params);
 	const page = store.listThreadsPage(owner, query.filter, query.limit, query.after);
-	return { threads: page.threads.map(summarize), next: page.next === null ? null : encodeCursor(page.next), total: page.total };
+	return { threads: summarize(page.threads), next: page.next === null ? null : encodeCursor(page.next), total: page.total };
 }
