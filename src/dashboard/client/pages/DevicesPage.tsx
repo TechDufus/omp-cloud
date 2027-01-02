@@ -77,6 +77,7 @@ function OpenOffer({ offer, busy, onCancel }: OpenOfferProps) {
 		try {
 			await navigator.clipboard.writeText(offer.code);
 			setCopy("copied");
+			window.setTimeout(() => setCopy("idle"), 2000);
 		} catch {
 			setCopy("failed");
 		}

@@ -424,9 +424,13 @@ export class CloudClient {
 		throw new CloudError({ code: "version_skew", message: `the cloud is ${service} and does not support ${capability}`, retriable: false, outcomeKnown: true, hint: UPGRADE_HINT });
 	}
 
-	/** Whether the service serves `capability`, from the last `whoami` (fetched when there is none yet). */
+	/** Whether the service serves `capability`, re-checking `whoami` once if the cached snapshot lacked it (e.g. after an upgrade). */
 	async #serves(capability: string, opts: CallOptions): Promise<boolean> {
-		return (this.#whoami ?? (await this.whoami(opts))).capabilities.includes(capability);
+		const cached = this.#whoami;
+		const who = cached ?? (await this.whoami(opts));
+		if (who.capabilities.includes(capability)) return true;
+		if (cached === undefined) return false;
+		return (await this.whoami(opts)).capabilities.includes(capability);
 	}
 
 	/** The newest threads, one page of the service's default size. */

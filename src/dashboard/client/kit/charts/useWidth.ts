@@ -11,6 +11,8 @@ export function useWidth<T extends HTMLElement>(): [RefObject<T | null>, number]
 		setWidth(el.clientWidth);
 		const observer = new ResizeObserver(entries => {
 			const next = Math.round(entries[0]?.contentRect.width ?? 0);
+			// Ignore 0 when the parent page is hidden (`<div hidden>`) so returning to the tab never flashes blank charts.
+			if (next === 0) return;
 			setWidth(prev => (prev === next ? prev : next));
 		});
 		observer.observe(el);

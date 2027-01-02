@@ -74,7 +74,7 @@ Check it out locally: `/cloud pull <id>`
 <!-- omp-cloud:end -->
 ```
 
-The reply is cut to 6000 characters. Every later push updates only that section (`updated pull request #<n> <url>`), so what you wrote above or below the markers stays, and an unchanged body sends no request (no event). A pull request that was merged is followed by a new one on the next push; one **closed without merging** is taken as your answer: nothing opens again and the event says `pull request #<n> was closed; not opening another`. The thread's `pr` field holds `{number, url}`, the turn card shows `PR #<n> <url>`, the dashboard's thread page links it, and the `cloud` tool's `status` prints `pr: <url>`.
+The reply is cut to 6000 characters. A marker inside the reply, the name or the model is made inert with a zero-width space after `omp-cloud`, so the section always has exactly one of each and the text still reads the same. Every later push updates only that section (`updated pull request #<n> <url>`), so what you wrote above or below the markers stays, and an unchanged body sends no request (no event). A pull request that was merged is followed by a new one on the next push; one **closed without merging** is taken as your answer: nothing opens again and the event says `pull request #<n> was closed; not opening another`. The thread's `pr` field holds `{number, url}`, the turn card shows `PR #<n> <url>`, the dashboard's thread page links it, and the `cloud` tool's `status` prints `pr: <url>`.
 
 A pull request that fails (the App was uninstalled, GitHub is down) is a `pr` event `pull request failed: <message>`. It never changes `pushed`: the branch is on the remote either way.
 

@@ -28,13 +28,18 @@ function jsonError(status: number, message: string): Response {
 	return Response.json({ error: message }, { status });
 }
 
-/** The upstream server of `name` in the thread's `secrets.json`; null when there is none or it is not http. */
-async function entryOf(store: McpProxyOptions["store"], threadId: string, name: string): Promise<Extract<ThreadMcpServer, { type: "http" }> | null> {
+const MAX_MCP_CACHE = 256;
+
+/** The HTTP MCP servers of a thread's `secrets.json`, indexed by name. */
+async function loadThreadMcp(store: McpProxyOptions["store"], threadId: string): Promise<Map<string, Extract<ThreadMcpServer, { type: "http" }>>> {
+	const map = new Map<string, Extract<ThreadMcpServer, { type: "http" }>>();
 	const blob = await store.blob(threadId, "secrets.json");
-	if (blob === null) return null;
+	if (blob === null) return map;
 	const raw: unknown = JSON.parse(await blob.text());
-	const entry = parseMcpServers(isRecord(raw) ? raw.mcp : undefined).find(server => server.name === name);
-	return entry?.type === "http" ? entry : null;
+	for (const server of parseMcpServers(isRecord(raw) ? raw.mcp : undefined)) {
+		if (server.type === "http") map.set(server.name, server);
+	}
+	return map;
 }
 
 /** Whether `hostname` (a URL host) is or resolves to an address `refused` names. A lookup failure is not a refusal: the connect reports it. */
@@ -56,6 +61,23 @@ async function resolvesToRefused(hostname: string, refused: (address: string) =>
 export function serveMcpProxy(options: McpProxyOptions): Bun.Server<undefined> {
 	const own = options.own ?? [];
 	const refused = options.refused ?? ((address: string) => isRefusedUpstream(address, own));
+	// A thread's `secrets.json` is immutable for the life of the thread; cache parsed HTTP server configs in a bounded LRU.
+	const threadServers = new Map<string, Map<string, Extract<ThreadMcpServer, { type: "http" }>>>();
+	async function entryOf(threadId: string, name: string): Promise<Extract<ThreadMcpServer, { type: "http" }> | null> {
+		let servers = threadServers.get(threadId);
+		if (servers === undefined) {
+			servers = await loadThreadMcp(options.store, threadId);
+			threadServers.set(threadId, servers);
+			if (threadServers.size > MAX_MCP_CACHE) {
+				const oldest = threadServers.keys().next().value;
+				if (oldest !== undefined) threadServers.delete(oldest);
+			}
+		} else {
+			threadServers.delete(threadId);
+			threadServers.set(threadId, servers);
+		}
+		return servers.get(name) ?? null;
+	}
 	return Bun.serve({
 		hostname: options.listen.hostname,
 		port: options.listen.port,
@@ -68,7 +90,7 @@ export function serveMcpProxy(options: McpProxyOptions): Bun.Server<undefined> {
 			if (thread === null || thread.phase === "failed") return jsonError(401, "unknown token");
 			let entry: Extract<ThreadMcpServer, { type: "http" }> | null;
 			try {
-				entry = await entryOf(options.store, thread.id, name);
+				entry = await entryOf(thread.id, name);
 			} catch {
 				return jsonError(500, "the thread's MCP servers could not be read");
 			}

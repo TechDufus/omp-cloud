@@ -155,12 +155,23 @@ export class CloudAcpAgent implements Agent {
 		return this.#guarded(async () => {
 			const cwd = params.cwd ?? undefined;
 			const cloud = await this.#env.connect(cwd ?? process.cwd());
-			const page = await cloud.client.listThreadsPage({ limit: 50, before: params.cursor ?? undefined });
 			const workspace = cloud.root ?? cwd;
-			const threads = cwd === undefined ? page.threads : page.threads.filter(thread => thread.workspace === workspace);
+			const matched = [];
+			let cursor: string | undefined = params.cursor ?? undefined;
+			// When filtering by cwd, scan up to 3 pages so multi-repo users still find sessions beyond the newest 50 global threads.
+			const maxPages = cwd === undefined ? 1 : 3;
+			for (let p = 0; p < maxPages; p++) {
+				const page = await cloud.client.listThreadsPage({ limit: 50, before: cursor });
+				cursor = page.next ?? undefined;
+				for (const thread of page.threads) {
+					if (cwd === undefined || thread.workspace === workspace) matched.push(thread);
+				}
+				if (cursor === undefined || matched.length >= 50) break;
+			}
+			const threads = matched;
 			return {
 				sessions: threads.map(thread => ({ sessionId: sessionIdOf(thread), cwd: thread.workspace || cwd || "", title: thread.name || thread.title, updatedAt: thread.lastActivityAt })),
-				nextCursor: page.next,
+				nextCursor: cursor ?? null,
 			};
 		});
 	}

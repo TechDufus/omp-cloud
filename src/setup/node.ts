@@ -412,7 +412,7 @@ export async function runNode(args: NodeArgs, ctx: SetupContext): Promise<number
 			reporter.warn("omp-cloud: no terminal to ask on; run omp-cloud setup node in a terminal, or pass --yes");
 			return 2;
 		}
-		if (!(await ctx.confirm("Continue? [Y/n]"))) {
+		if (!(await ctx.confirm("Continue? [Y/n]", true))) {
 			reporter.warn("nothing was changed");
 			return 1;
 		}

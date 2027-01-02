@@ -128,7 +128,7 @@ export async function runUninstall(args: UninstallArgs, ctx: SetupContext): Prom
 			process.stderr.write("omp-cloud: no terminal to ask on; run omp-cloud uninstall in a terminal, or pass --yes\n");
 			return 2;
 		}
-		if (!(await ctx.confirm("Continue? [y/N]"))) {
+		if (!(await ctx.confirm("Continue? [y/N]", false))) {
 			reporter.warn("nothing was removed");
 			return 1;
 		}
