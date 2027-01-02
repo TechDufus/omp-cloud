@@ -2,7 +2,7 @@
 import { createRoot } from "react-dom/client";
 import { getSession, getWhoami, onUnauthorized, signIn, signOut, type Whoami } from "./api";
 import { App } from "./app/App";
-import { messageOf } from "./app/query";
+import { clearQueryCache, messageOf } from "./app/query";
 import { SessionProvider } from "./app/session";
 import { resolveStartupSession, signInCodeFromHash } from "./app/startup";
 import { pendingUpdateVersion } from "./app/update-context";
@@ -15,6 +15,7 @@ let live: Live | null = null;
 function stopSession(): void {
 	live?.close();
 	live = null;
+	clearQueryCache();
 }
 
 /** Why the session ended: the restart of an update this browser asked for, else `otherwise`. */

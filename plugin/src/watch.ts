@@ -319,6 +319,8 @@ export interface WatchApi {
 interface Watched {
 	id: string;
 	events: ThreadEvent[];
+	/** Highest event seq already processed on this thread so re-watching avoids replaying the entire backlog from 0. */
+	lastSeq: number;
 	/** Turn ids whose completion was already reported. */
 	reported: Set<number>;
 	/** `<turn>:<question id>` of questions already announced. */
@@ -412,6 +414,8 @@ export class Watcher {
 		this.#pendingWatch.get(id)?.abort();
 		const ctrl = new AbortController();
 		this.#pendingWatch.set(id, ctrl);
+		// Snapshot lastSeq before fetching so any event arriving on the old follower during thread(id) is replayed by the new one.
+		const beforeSeq = this.#watched.get(id)?.lastSeq ?? 0;
 		let detail: ThreadDetail;
 		try {
 			detail = await this.#api.thread(id, { signal: ctrl.signal });
@@ -427,7 +431,8 @@ export class Watcher {
 		this.#close(old);
 		const w: Watched = {
 			id,
-			events: [],
+			events: old ? old.events.filter(e => e.seq <= beforeSeq) : [],
+			lastSeq: beforeSeq,
 			reported: new Set(detail.turns.filter(t => t.state !== "queued" && t.state !== "running").map(t => t.id)),
 			asked: new Set(),
 			detail,
@@ -465,7 +470,7 @@ export class Watcher {
 				onStale: e => this.#lose(w, e),
 				onRecover: () => this.#regain(w),
 			},
-			this.#followOptions,
+			{ ...this.#followOptions, ...(w.lastSeq > 0 ? { after: w.lastSeq } : {}) },
 		);
 		return null;
 	}
@@ -556,6 +561,7 @@ export class Watcher {
 
 	#onEvent(w: Watched, event: ThreadEvent): void {
 		if (w.closed) return;
+		if (event.seq > w.lastSeq) w.lastSeq = event.seq;
 		w.events = [...w.events, event].slice(-KEEP_EVENTS);
 		this.#agents?.event(w.detail, event);
 		this.#jobs?.event(w.detail, w.events, event);

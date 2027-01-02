@@ -332,7 +332,14 @@ export class AcpSession {
 		const follower = follow(
 			(id, options) => this.#cloud.client.events(id, { ...options, onText: live => this.#enqueue(following, () => this.#onText(live)) }),
 			thread,
-			{ onEvent: event => this.#enqueue(following, () => this.#onEvent(event)), onGiveUp: () => following.fail(RequestError.resourceNotFound(this.id)) },
+			{
+				onEvent: event => this.#enqueue(following, () => this.#onEvent(event)),
+				onGiveUp: () => following.fail(RequestError.resourceNotFound(this.id)),
+				onStale: error => {
+					const reason = error instanceof Error ? error.message : String(error);
+					this.#enqueue(following, () => this.#thought(`Lost contact with omp-cloud (${reason}); retrying…`));
+				},
+			},
 			{ after: this.#lastSeq, ...this.#env.follow },
 		);
 		try {

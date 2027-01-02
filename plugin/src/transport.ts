@@ -78,6 +78,8 @@ export function usedAddress(pin: ServerPin): string {
  * redirects to the browser), and the stored addresses are tried in order (the last good one first) when a connection fails.
  * `input` is any URL of the service; its host is replaced by each address in turn.
  */
+const FAILOVER_TIMEOUT_MS = 5000;
+
 export function pinnedFetch(pin: ServerPin): FetchFn {
 	const ca = certificatePem(pin.certificate);
 	const key = pinKey(pin);
@@ -87,14 +89,33 @@ export function pinnedFetch(pin: ServerPin): FetchFn {
 		const first = pin.addresses.indexOf(lastGood.get(key) ?? "");
 		const order = first <= 0 ? pin.addresses : [...pin.addresses.slice(first), ...pin.addresses.slice(0, first)];
 		let failure: unknown;
-		for (const address of order) {
+		for (let i = 0; i < order.length; i++) {
+			const address = order[i]!;
 			const target = new URL(url);
 			target.host = address;
+			const hasFallback = i + 1 < order.length;
+			const method = (init?.method ?? "GET").toUpperCase();
+			// Only bound the connect/headers phase of bodyless reads so SSE streams and large uploads/downloads are never killed mid-transfer.
+			const useFailoverTimeout = hasFallback && init?.body == null && (method === "GET" || method === "HEAD");
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			let attemptSignal = init?.signal;
+			if (useFailoverTimeout) {
+				const failover = new AbortController();
+				timer = setTimeout(() => failover.abort(new Error(`timed out connecting to ${address}`)), FAILOVER_TIMEOUT_MS);
+				attemptSignal = init?.signal ? AbortSignal.any([init.signal, failover.signal]) : failover.signal;
+			}
 			try {
-				const res = await fetch(target.href, { ...init, tls: { ca, checkServerIdentity: () => undefined }, redirect: init?.redirect === "manual" ? "manual" : "error" });
+				const res = await fetch(target.href, {
+					...init,
+					signal: attemptSignal,
+					tls: { ca, checkServerIdentity: () => undefined },
+					redirect: init?.redirect === "manual" ? "manual" : "error",
+				});
+				if (timer !== undefined) clearTimeout(timer);
 				lastGood.set(key, address);
 				return res;
 			} catch (e) {
+				if (timer !== undefined) clearTimeout(timer);
 				if (init?.signal?.aborted || isRedirectRefusal(e)) throw e;
 				failure = e;
 			}

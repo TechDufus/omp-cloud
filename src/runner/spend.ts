@@ -59,7 +59,7 @@ export function utcDay(now: Date): string {
  * cap that is set; with no cap set nothing is read.
  */
 export function checkSpend(
-	env: { store: Pick<Store, "getThread" | "spend" | "daySpend">; settings: Pick<Settings, "get"> },
+	env: { store: Pick<Store, "threadOwner" | "threadCost" | "daySpend">; settings: Pick<Settings, "get"> },
 	thread: Pick<Thread, "id" | "policy">,
 	turnCost: number,
 	phase: SpendPhase,
@@ -69,9 +69,9 @@ export function checkSpend(
 	if (caps.turn <= 0 && caps.thread <= 0 && caps.day <= 0) return null;
 	const totals: SpendTotals = { turn: turnCost, thread: turnCost, day: turnCost };
 	if (caps.thread > 0 || caps.day > 0) {
-		const owner = env.store.getThread(thread.id)?.owner;
-		if (owner === undefined) return null;
-		if (caps.thread > 0) totals.thread += env.store.spend(owner, "").threads.find(row => row.thread === thread.id)?.cost ?? 0;
+		const owner = env.store.threadOwner(thread.id);
+		if (owner === null) return null;
+		if (caps.thread > 0) totals.thread += env.store.threadCost(thread.id);
 		if (caps.day > 0) totals.day += env.store.daySpend(owner, utcDay(now));
 	}
 	return breachOf(caps, totals, phase);

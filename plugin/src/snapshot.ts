@@ -137,27 +137,38 @@ async function deltaBase(root: string, head: string, upstream: Upstream | undefi
 }
 
 async function readSecretFiles(root: string, entries: string[]): Promise<{ path: string; content: string }[]> {
-	const out: { path: string; content: string }[] = [];
+	const normalized: { path: string; abs: string }[] = [];
 	for (const entry of entries) {
 		const p = process.platform === "win32" ? entry.replaceAll("\\", "/") : entry;
 		if (p.includes("\\")) throw new UserError(`☁ secretFiles entry ${entry} contains a backslash; separate path segments with /`);
 		const unsafe =
 			isAbsolute(p) || posix.normalize(p) !== p || p === ".." || p.startsWith("../") || p === ".git" || p.startsWith(".git/");
 		if (unsafe) throw new Error(`${p} is not a safe workspace-relative path`);
-		const abs = join(root, p);
-		let st: Awaited<ReturnType<typeof stat>>;
-		try {
-			st = await stat(abs);
-		} catch {
-			throw new Error(`${p} does not exist`);
-		}
-		if (!st.isFile()) throw new Error(`${p} is not a regular file`);
-		if (st.size > MAX_SECRET_FILE_BYTES) throw new Error(`${p} is over ${MAX_SECRET_FILE_BYTES / 1024} KiB`);
-		const ignored = await gitRaw(root, ["check-ignore", "-q", "--", p]);
-		if (ignored.code !== 0) throw new Error(`${p} is not gitignored; refusing to ship it`);
-		out.push({ path: p, content: (await readFile(abs)).toString("base64") });
+		normalized.push({ path: p, abs: join(root, p) });
 	}
-	return out;
+	if (normalized.length === 0) return [];
+	// Validate stats and batch check-ignore in one git invocation instead of N sequential spawns.
+	const [stats, ignoreCheck] = await Promise.all([
+		Promise.all(
+			normalized.map(async ({ path: p, abs }) => {
+				let st: Awaited<ReturnType<typeof stat>>;
+				try {
+					st = await stat(abs);
+				} catch {
+					throw new Error(`${p} does not exist`);
+				}
+				if (!st.isFile()) throw new Error(`${p} is not a regular file`);
+				if (st.size > MAX_SECRET_FILE_BYTES) throw new Error(`${p} is over ${MAX_SECRET_FILE_BYTES / 1024} KiB`);
+				return { path: p, abs };
+			}),
+		),
+		gitRaw(root, ["check-ignore", "-z", "--stdin"], { input: `${normalized.map(n => n.path).join("\0")}\0` }),
+	]);
+	const ignoredSet = new Set(ignoreCheck.stdout.split("\0").filter(s => s !== ""));
+	for (const { path: p } of stats) {
+		if (!ignoredSet.has(p)) throw new Error(`${p} is not gitignored; refusing to ship it`);
+	}
+	return Promise.all(stats.map(async ({ path: p, abs }) => ({ path: p, content: (await readFile(abs)).toString("base64") })));
 }
 
 // Basename patterns of files that hold credentials; see `isCredentialPath`.
@@ -226,15 +237,26 @@ async function listUntracked(root: string): Promise<string[]> {
 	return out === "" ? [] : out.split("\0").filter(p => p !== "").sort();
 }
 
-/** Files and lines the WIP commit changes relative to HEAD. */
+/** Files and lines the WIP commit changes relative to HEAD (single cached diff pass). */
 async function wipStat(root: string, indexEnv: Record<string, string>): Promise<{ files: number; insertions: number; deletions: number }> {
-	const names = await git(root, ["diff", "--cached", "--name-only", "-z", "HEAD"], { env: indexEnv });
-	const short = await git(root, ["diff", "--cached", "--shortstat", "HEAD"], { env: indexEnv });
-	return {
-		files: names === "" ? 0 : names.split("\0").filter(p => p !== "").length,
-		insertions: Number(/(\d+) insertion/.exec(short)?.[1] ?? 0),
-		deletions: Number(/(\d+) deletion/.exec(short)?.[1] ?? 0),
-	};
+	const raw = await git(root, ["diff", "--cached", "--numstat", "-z", "HEAD"], { env: indexEnv });
+	if (raw === "") return { files: 0, insertions: 0, deletions: 0 };
+	const parts = raw.split("\0");
+	let files = 0;
+	let insertions = 0;
+	let deletions = 0;
+	for (let i = 0; i < parts.length; ) {
+		const rec = parts[i++] ?? "";
+		if (rec === "") continue;
+		const match = /^(\d+|-)\t(\d+|-)\t(.*)$/s.exec(rec);
+		if (match === null) continue;
+		// Rename record has empty path followed by old and new path entries.
+		if (match[3] === "") i += 2;
+		files++;
+		if (match[1] !== "-") insertions += Number(match[1]);
+		if (match[2] !== "-") deletions += Number(match[2]);
+	}
+	return { files, insertions, deletions };
 }
 
 /** The repository's current branch ("" when detached), its upstream and that upstream remote's raw URL ("" when the handoff would record no remote). */
@@ -276,11 +298,24 @@ async function commitHandoff(root: string, tree: string, author: { name: string;
 	return git(root, ["-c", "commit.gpgsign=false", ...args], { env });
 }
 
-/** The commit author of `cwd`'s git configuration, else a placeholder. */
+/** The commit author of `cwd`'s git configuration, else a placeholder (single NUL-delimited git config spawn). */
 export async function readAuthor(cwd: string): Promise<{ name: string; email: string }> {
+	const r = await gitRaw(cwd, ["config", "--get-regexp", "-z", "^user\\.(name|email)$"]);
+	let name = "";
+	let email = "";
+	if (r.code === 0 && r.stdout !== "") {
+		for (const entry of r.stdout.split("\0")) {
+			if (entry === "") continue;
+			const nl = entry.indexOf("\n");
+			const key = nl === -1 ? entry : entry.slice(0, nl);
+			const val = nl === -1 ? "" : entry.slice(nl + 1).trim();
+			if (key === "user.name") name = val;
+			else if (key === "user.email") email = val;
+		}
+	}
 	return {
-		name: (await gitOpt(cwd, ["config", "user.name"])) || DEFAULT_AUTHOR.name,
-		email: (await gitOpt(cwd, ["config", "user.email"])) || DEFAULT_AUTHOR.email,
+		name: name || DEFAULT_AUTHOR.name,
+		email: email || DEFAULT_AUTHOR.email,
 	};
 }
 
@@ -297,16 +332,18 @@ export async function takeSnapshot(opts: SnapshotOptions): Promise<Snapshot> {
 	if (headRes.code !== 0) throw new Error("the repository has no commits");
 	const head = headRes.stdout.trim();
 
-	const { localBranch, upstream, remoteURL } = await resolveRemote(root);
-
-	// Fail on unshippable secrets before spending time on the bundle.
-	const secretFiles = await readSecretFiles(root, opts.secretFiles);
+	// Fail on unshippable secrets while resolving remote, author and untracked files in parallel.
 	const secretEnv = readSecretEnv(opts.secretEnv, opts.env);
+	const [{ localBranch, upstream, remoteURL }, secretFiles, { name, email }, allUntracked] = await Promise.all([
+		resolveRemote(root),
+		readSecretFiles(root, opts.secretFiles),
+		readAuthor(root),
+		opts.wip !== false ? listUntracked(root) : Promise.resolve<string[]>([]),
+	]);
 
 	const baseCommit = await deltaBase(root, head, upstream, opts.gitHosts, remoteURL);
-	const commits = Number(await git(root, ["rev-list", "--count", baseCommit === "" ? head : `${baseCommit}..${head}`]));
-
-	const { name, email } = await readAuthor(root);
+	const commitsPromise = git(root, ["rev-list", "--count", baseCommit === "" ? head : `${baseCommit}..${head}`]).then(Number);
+	commitsPromise.catch(() => undefined);
 
 	// WIP commit via a private index so the user's index is never touched.
 	let withheld: string[] = [];
@@ -319,13 +356,18 @@ export async function takeSnapshot(opts: SnapshotOptions): Promise<Snapshot> {
 		await git(root, ["read-tree", "HEAD"], { env: indexEnv });
 		await git(root, ["add", "-A", "--", "."], { env: indexEnv });
 		withheld = await withholdCredentials(root, indexEnv, secretFiles.map(f => f.path));
-		untracked = (await listUntracked(root)).filter(p => !withheld.includes(p));
-		const tree = await git(root, ["write-tree"], { env: indexEnv });
-		wip = await wipStat(root, indexEnv);
-		if (tree !== (await git(root, ["rev-parse", "HEAD^{tree}"]))) {
+		untracked = withheld.length === 0 ? allUntracked : allUntracked.filter(p => !withheld.includes(p));
+		const [tree, wipMeasured, headTree] = await Promise.all([
+			git(root, ["write-tree"], { env: indexEnv }),
+			wipStat(root, indexEnv),
+			git(root, ["rev-parse", "HEAD^{tree}"]),
+		]);
+		wip = wipMeasured;
+		if (tree !== headTree) {
 			handoff = await commitHandoff(root, tree, { name, email }, warnings, opts.signTimeoutMs ?? SIGN_TIMEOUT_MS);
 		}
 	}
+	const commits = await commitsPromise;
 
 	// The handoff is the base itself (git refuses an empty bundle): nothing to upload.
 	let bundlePath: string | null = null;

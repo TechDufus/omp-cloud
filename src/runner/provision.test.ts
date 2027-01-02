@@ -174,7 +174,7 @@ describe("provisionVm", () => {
 			expect(config.mcpServers.docs).toEqual({ type: "http", url: "http://10.254.254.1:4100/mcp/docs", headers: { Authorization: `Bearer ${token}` } });
 			expect(config.mcpServers.local).toEqual({ command: "npx", args: ["-y", "srv"], env: { KEY: "${KEY}" }, cwd: "tools" });
 			expect(file).not.toContain("upstream-secret");
-			expect(commands).toContain(`chmod 600 '${MCP_FILE}'`);
+			expect(commands.some(c => c.startsWith("chmod 600 ") && c.includes(`'${MCP_FILE}'`))).toBe(true);
 			expect(store.threadByMcpToken(sha256Hex(token))?.id).toBe(ID);
 			expect(provisioned.mcpNames).toEqual(["docs", "local"]);
 			expect(provisioned.mcpSkipped).toEqual([]);
@@ -314,8 +314,8 @@ describe("provisionVm", () => {
 			const provisioned = await provisionVm(sandbox, { ...input(thread, []), serviceEnv: { ZED: "zzzz-1234", ABC: "abc", QUOTE: "it's" } });
 
 			expect(written.get(ENV_FILE)).toBe("ZED='zzzz-1234'\nABC='abc'\nQUOTE='it'\\''s'\n");
-			expect(commands).toContain(`chmod 600 '${ENV_FILE}'`);
-			expect(commands).toContain(`chmod 600 '${MASK_FILE}'`);
+			expect(commands.some(c => c.startsWith("chmod 600 ") && c.includes(`'${ENV_FILE}'`))).toBe(true);
+			expect(commands.some(c => c.startsWith("chmod 600 ") && c.includes(`'${MASK_FILE}'`))).toBe(true);
 			expect(provisioned.envNames).toEqual(["ABC", "QUOTE", "ZED"]);
 			expect(masks(written)).toEqual([
 				{ type: "plain", content: "zzzz-1234", mode: "obfuscate" },

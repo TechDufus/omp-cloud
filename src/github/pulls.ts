@@ -8,14 +8,27 @@ const MAX_REPLY_CHARS = 6000;
 
 export type PullRequestAction = "opened" | "updated" | "unchanged" | "closed";
 
+/** What both markers start with, and the same text with a zero-width space in it, which renders alike and matches neither. */
+const MARKER_PREFIX = "<!-- omp-cloud:";
+const INERT_MARKER_PREFIX = "<!-- omp-cloud\u200b:";
+
+/**
+ * `text` with any section marker in it made inert. The section must hold exactly one begin and one end marker:
+ * `replaceSection` ends the old section at the first end marker, so one inside a reply would leave the rest of that
+ * reply in the body as if the owner had written it.
+ */
+function inert(text: string): string {
+	return text.replaceAll(MARKER_PREFIX, INERT_MARKER_PREFIX);
+}
+
 /** The omp-cloud section of a pull request's body: who made the change and its latest reply. */
 export function pullRequestSection(input: { threadId: string; name: string; model: string; reply: string }): string {
 	const reply = input.reply.length > MAX_REPLY_CHARS ? `${input.reply.slice(0, MAX_REPLY_CHARS)}…` : input.reply;
 	return [
 		SECTION_BEGIN,
-		`**omp-cloud** thread \`${input.threadId}\` · ${input.name} · model \`${input.model}\``,
+		`**omp-cloud** thread \`${input.threadId}\` · ${inert(input.name)} · model \`${inert(input.model)}\``,
 		"",
-		reply,
+		inert(reply),
 		"",
 		`Check it out locally: \`/cloud pull ${input.threadId}\``,
 		SECTION_END,

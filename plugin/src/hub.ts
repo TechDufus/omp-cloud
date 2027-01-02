@@ -286,6 +286,10 @@ export class HubComponent {
 			this.#move(1);
 			return true;
 		}
+		if (id === "return" || id === "enter") {
+			if (this.selected !== undefined) this.#run("open");
+			return true;
+		}
 		if (id === "u" && this.#updateReady() !== undefined) {
 			this.#run("update");
 			return true;

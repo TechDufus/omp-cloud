@@ -8,6 +8,9 @@ import { intParam } from "./query";
 const KEEPALIVE_MS = 15_000;
 /** Events read per backlog page. */
 const PAGE_SIZE = 500;
+const ENCODER = new TextEncoder();
+const KEEPALIVE_CHUNK = ENCODER.encode(": keepalive\n\n");
+const CONNECTED_CHUNK = ENCODER.encode(": connected\n\n");
 
 export interface EventStreamOptions {
 	/** Test seam: the keepalive interval in milliseconds. */
@@ -15,16 +18,16 @@ export interface EventStreamOptions {
 }
 
 /** The resume point: `?after=`, else the `Last-Event-ID` header, else 0. */
-function parseAfter(req: Request): number {
-	const raw = new URL(req.url).searchParams.get("after") ?? req.headers.get("last-event-id") ?? "0";
+function parseAfter(req: Request, url: URL): number {
+	const raw = url.searchParams.get("after") ?? req.headers.get("last-event-id") ?? "0";
 	const after = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
 	if (!Number.isSafeInteger(after)) throw new ApiError(400, "after must be a non-negative integer");
 	return after;
 }
 
 /** `?text=1` asks for the running turn's reply text too; absent is off. Throws ApiError(400) for any other value. */
-function parseText(req: Request): boolean {
-	const raw = new URL(req.url).searchParams.get("text");
+function parseText(url: URL): boolean {
+	const raw = url.searchParams.get("text");
 	if (raw === null) return false;
 	if (raw !== "1") throw new ApiError(400, "text must be 1");
 	return true;
@@ -42,23 +45,59 @@ export function eventStream(
 	req: Request,
 	server: ApiServer | undefined,
 	options: EventStreamOptions = {},
+	parsedUrl?: URL,
 ): Response {
-	const after = parseAfter(req);
-	const wantsText = parseText(req);
+	const url = parsedUrl ?? new URL(req.url);
+	const after = parseAfter(req, url);
+	const wantsText = parseText(url);
 	// The stream is silent between events; Bun's idle timeout would cut the connection.
 	server?.timeout(req, 0);
 
-	const encoder = new TextEncoder();
 	let cleanup: () => void = () => {};
+	let lastSent = after;
+	let closed = false;
+	let backlogDone = false;
+	let sentAnything = false;
+	const queued: ThreadEvent[] = [];
+	let keepalive: NodeJS.Timeout | undefined;
+	let unsubscribe: (() => void) | undefined;
+
+	const sendTo = (controller: ReadableStreamDefaultController<Uint8Array>, event: ThreadEvent): void => {
+		if (closed || event.seq <= lastSent) return;
+		lastSent = event.seq;
+		sentAnything = true;
+		const data = JSON.stringify({
+			seq: event.seq,
+			at: event.at,
+			kind: event.kind,
+			turn: event.turn,
+			text: event.text,
+		});
+		controller.enqueue(ENCODER.encode(`id: ${event.seq}\ndata: ${data}\n\n`));
+	};
+
+	// Not an event: no `id:` line, so `Last-Event-ID` never names it.
+	const sendTextTo = (controller: ReadableStreamDefaultController<Uint8Array>, live: LiveText): void => {
+		if (closed) return;
+		sentAnything = true;
+		const data = JSON.stringify({ turn: live.turn, message: live.message, offset: live.offset, text: live.text });
+		controller.enqueue(ENCODER.encode(`event: text\ndata: ${data}\n\n`));
+	};
+
+	const finishBacklog = (controller: ReadableStreamDefaultController<Uint8Array>): void => {
+		if (closed || backlogDone) return;
+		for (const event of queued) sendTo(controller, event);
+		queued.length = 0;
+		// Snapshot live text once synchronously right before switching to live delivery so no delta is duplicated or reordered.
+		const snapshot = wantsText ? store.liveText(threadId) : null;
+		if (snapshot !== null) sendTextTo(controller, snapshot);
+		backlogDone = true;
+		// Bun sends the response headers with the first chunk; without a backlog the client would wait for a keepalive.
+		if (!closed && !sentAnything) controller.enqueue(CONNECTED_CHUNK);
+	};
+
 	const body = new ReadableStream<Uint8Array>({
 		start(controller) {
-			let lastSent = after;
-			let closed = false;
-			let backlogDone = false;
-			const queued: (ThreadEvent | LiveText)[] = [];
-			let keepalive: NodeJS.Timeout | undefined;
-			let unsubscribe: (() => void) | undefined;
-
 			const stop = (): void => {
 				if (closed) return;
 				closed = true;
@@ -74,26 +113,6 @@ export function eventStream(
 			}
 			cleanup = stop;
 
-			const send = (event: ThreadEvent): void => {
-				if (closed || event.seq <= lastSent) return;
-				lastSent = event.seq;
-				const data = JSON.stringify({
-					seq: event.seq,
-					at: event.at,
-					kind: event.kind,
-					turn: event.turn,
-					text: event.text,
-				});
-				controller.enqueue(encoder.encode(`id: ${event.seq}\ndata: ${data}\n\n`));
-			};
-
-			// Not an event: no `id:` line, so `Last-Event-ID` never names it.
-			const sendText = (live: LiveText): void => {
-				if (closed) return;
-				const data = JSON.stringify({ turn: live.turn, message: live.message, offset: live.offset, text: live.text });
-				controller.enqueue(encoder.encode(`event: text\ndata: ${data}\n\n`));
-			};
-
 			if (req.signal.aborted) {
 				end();
 				return;
@@ -103,38 +122,47 @@ export function eventStream(
 				// Subscribe before reading so no event falls between the backlog and the live stream.
 				unsubscribe = store.subscribe(threadId, {
 					event: event => {
-						if (backlogDone) send(event);
+						if (backlogDone) sendTo(controller, event);
 						else queued.push(event);
 					},
 					deleted: end,
 					...(wantsText
 						? {
 								text: (live: LiveText) => {
-									if (backlogDone) sendText(live);
-									else queued.push(live);
+									if (backlogDone) sendTextTo(controller, live);
 								},
 							}
 						: {}),
 				});
 				keepalive = setInterval(() => {
-					if (!closed) controller.enqueue(encoder.encode(": keepalive\n\n"));
+					if (!closed) controller.enqueue(KEEPALIVE_CHUNK);
 				}, options.keepaliveMs ?? KEEPALIVE_MS);
-				for (let page = store.events(threadId, lastSent, PAGE_SIZE); page.length > 0 && !closed; ) {
-					for (const event of page) send(event);
-					page = store.events(threadId, lastSent, PAGE_SIZE);
+				// Deliver up to one full page immediately so small backlogs switch to live right away; larger backlogs yield via pull() with backpressure.
+				let sentInStart = 0;
+				while (!closed && sentInStart < PAGE_SIZE) {
+					const page = store.events(threadId, lastSent, PAGE_SIZE);
+					if (page.length === 0) {
+						finishBacklog(controller);
+						break;
+					}
+					for (const event of page) {
+						sendTo(controller, event);
+						sentInStart++;
+					}
 				}
-				const snapshot = wantsText ? store.liveText(threadId) : null;
-				if (snapshot !== null) sendText(snapshot);
-				for (const item of queued) {
-					if ("seq" in item) send(item);
-					else sendText(item);
-				}
-				queued.length = 0;
-				backlogDone = true;
-				// Bun sends the response headers with the first chunk; without a backlog the client would wait for a keepalive.
-				if (!closed && lastSent === after) controller.enqueue(encoder.encode(": connected\n\n"));
 			} catch (error) {
 				stop();
+				throw error;
+			}
+		},
+		pull(controller) {
+			if (closed || backlogDone) return;
+			try {
+				const page = store.events(threadId, lastSent, PAGE_SIZE);
+				for (const event of page) sendTo(controller, event);
+				if (page.length === 0) finishBacklog(controller);
+			} catch (error) {
+				cleanup();
 				throw error;
 			}
 		},
@@ -162,7 +190,6 @@ export function globalEventStream(
 ): Response {
 	server?.timeout(req, 0);
 
-	const encoder = new TextEncoder();
 	let cleanup: () => void = () => {};
 	const body = new ReadableStream<Uint8Array>({
 		start(controller) {
@@ -185,7 +212,7 @@ export function globalEventStream(
 			cleanup = stop;
 
 			const send = (data: unknown): void => {
-				if (!closed) controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
+				if (!closed) controller.enqueue(ENCODER.encode(`data: ${JSON.stringify(data)}\n\n`));
 			};
 
 			if (req.signal.aborted) {
@@ -203,10 +230,10 @@ export function globalEventStream(
 				},
 			});
 			keepalive = setInterval(() => {
-				if (!closed) controller.enqueue(encoder.encode(": keepalive\n\n"));
+				if (!closed) controller.enqueue(KEEPALIVE_CHUNK);
 			}, options.keepaliveMs ?? KEEPALIVE_MS);
 			// Bun sends the response headers with the first chunk.
-			controller.enqueue(encoder.encode(": connected\n\n"));
+			controller.enqueue(CONNECTED_CHUNK);
 		},
 		cancel() {
 			cleanup();
@@ -247,16 +274,7 @@ export function eventsPage(store: Store, threadId: string, url: URL): EventsPage
 	}
 
 	// One more than a page tells whether another page exists.
-	const matched: ThreadEvent[] = [];
-	for (let cursor = after; matched.length <= limit; ) {
-		const batch = store.events(threadId, cursor, PAGE_SIZE);
-		for (const event of batch) {
-			cursor = event.seq;
-			if ((turn === null || event.turn === turn) && (kinds.length === 0 || kinds.includes(event.kind))) matched.push(event);
-			if (matched.length > limit) break;
-		}
-		if (batch.length < PAGE_SIZE) break;
-	}
+	const matched = store.eventsFiltered(threadId, after, limit + 1, kinds, turn);
 	const page = matched.slice(0, limit).map((event) => ({ seq: event.seq, at: event.at, kind: event.kind, turn: event.turn, text: event.text }));
 	return { events: page, next: matched.length > limit ? (page.at(-1)?.seq ?? null) : null };
 }

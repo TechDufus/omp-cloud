@@ -227,8 +227,41 @@ const COMMON_HEADERS: Record<string, string> = {
 	"X-Content-Type-Options": "nosniff",
 };
 
-function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
-	return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
+const GZIP_MIN_BYTES = 1024;
+
+function acceptsGzip(req: Request): boolean {
+	const ae = req.headers.get("accept-encoding");
+	if (ae === null) return false;
+	for (const part of ae.split(",")) {
+		const [rawCoding, ...params] = part.split(";").map(s => s.trim().toLowerCase());
+		if (rawCoding !== "gzip") continue;
+		const qParam = params.find(p => p.startsWith("q="));
+		if (qParam === undefined) return true;
+		const q = Number(qParam.slice(2));
+		return Number.isFinite(q) && q > 0;
+	}
+	return false;
+}
+
+function mergeVary(existing: string | undefined, token: string): string {
+	if (!existing) return token;
+	const parts = existing.split(",").map(s => s.trim());
+	if (parts.some(p => p.toLowerCase() === token.toLowerCase())) return existing;
+	return `${existing}, ${token}`;
+}
+
+function json(status: number, body: unknown, headers: Record<string, string> = {}, req?: Request): Response {
+	const text = JSON.stringify(body);
+	const outHeaders: Record<string, string> = { "Content-Type": "application/json", ...headers };
+	if (req !== undefined) {
+		outHeaders.Vary = mergeVary(outHeaders.Vary ?? outHeaders.vary, "Accept-Encoding");
+		delete outHeaders.vary;
+		if (text.length >= GZIP_MIN_BYTES && acceptsGzip(req)) {
+			outHeaders["Content-Encoding"] = "gzip";
+			return new Response(Bun.gzipSync(Buffer.from(text)), { status, headers: outHeaders });
+		}
+	}
+	return new Response(text, { status, headers: outHeaders });
 }
 
 function errorResponse(error: unknown): Response {
@@ -283,6 +316,7 @@ function stringListField(body: Record<string, unknown>, key: string): string[] {
 /** Builds the API over `options.store`. */
 export function createApp(options: AppOptions): App {
 	const { store, apiTokenSha256, dataDir, models, ompVersion, logins, settings, git, remote, modelIds, update, github, preview } = options;
+	const ownerTokenDigest = Buffer.from(apiTokenSha256, "hex");
 	const secrets = options.secrets ?? new ServiceSecrets(store);
 	const questionTimeoutSeconds = options.questionTimeoutSeconds ?? 0;
 	const inspectGate = options.inspectGate ?? INSPECTION_GATE;
@@ -326,8 +360,8 @@ export function createApp(options: AppOptions): App {
 		};
 		if (route === "result") {
 			headers["X-Omp-Branch"] = RESULT_BRANCH_PREFIX + thread.id;
-			const resultTurn = store.threadStats(thread.id).resultTurn;
-			if (resultTurn !== null) headers["X-Omp-Head"] = resultTurn.head;
+			const head = store.resultHead(thread.id);
+			if (head !== null) headers["X-Omp-Head"] = head;
 			headers["X-Omp-Base"] = thread.repo.baseCommit;
 		}
 		return caller.device === null ? new Response(file, { headers }) : deviceDownload(file, req, headers, req.signal);
@@ -338,32 +372,33 @@ export function createApp(options: AppOptions): App {
 		thread: Thread,
 		caller: Caller,
 		req: Request,
+		url: URL,
 		server: ApiServer | undefined,
 	): Promise<Response> {
 		switch (route.name) {
-			case "get":
-				return json(
-					200,
-					detailView(thread, store.threadStats(thread.id), store.turns(thread.id), store.vm(thread.id), questionTimeoutSeconds),
-				);
+			case "get": {
+				const turns = store.turns(thread.id);
+				const stats = store.threadStatsFromTurns(thread, turns);
+				return json(200, detailView(thread, stats, turns, store.vm(thread.id), questionTimeoutSeconds), {}, req);
+			}
 			case "delete":
 				requireActive(store, caller, req.signal);
 				if (!(await store.deleteThread(thread.id))) throw new ApiError(404, "not found");
 				return json(202, { status: "deleting" });
 			case "events":
-				return new URL(req.url).searchParams.get("format") === "json"
-					? json(200, eventsPage(store, thread.id, new URL(req.url)))
-					: eventStream(store, thread.id, req, server);
+				return url.searchParams.get("format") === "json"
+					? json(200, eventsPage(store, thread.id, url), {}, req)
+					: eventStream(store, thread.id, req, server, {}, url);
 			case "reply": {
-				const turn = store.turns(thread.id).find((t) => t.id === route.turn);
-				if (turn === undefined) throw new ApiError(404, `no turn ${route.turn}`);
-				return json(200, turnTextPage(turn, new URL(req.url)));
+				const turn = store.turn(thread.id, route.turn);
+				if (turn === null) throw new ApiError(404, `no turn ${route.turn}`);
+				return json(200, turnTextPage(turn, url), {}, req);
 			}
 			case "diff":
 			case "tree":
-				return inspectResponse({ store, git, gate: inspectGate, signal: req.signal }, thread, route.name, new URL(req.url), "");
+				return inspectResponse({ store, git, gate: inspectGate, signal: req.signal }, thread, route.name, url, "");
 			case "files":
-				return inspectResponse({ store, git, gate: inspectGate, signal: req.signal }, thread, "files", new URL(req.url), route.path);
+				return inspectResponse({ store, git, gate: inspectGate, signal: req.signal }, thread, "files", url, route.path);
 			case "messages": {
 				const body = await readJsonObject(req, MAX_MESSAGE_BODY_BYTES);
 				const text = stringField(body, "text");
@@ -412,9 +447,9 @@ export function createApp(options: AppOptions): App {
 		}
 	}
 
-	async function handle(caller: Caller, req: Request, server: ApiServer | undefined): Promise<Response> {
+	async function handle(caller: Caller, req: Request, url: URL, server: ApiServer | undefined): Promise<Response> {
 		const { principal } = caller;
-		const pathname = new URL(req.url).pathname;
+		const pathname = url.pathname;
 		requireScope(caller, req.method, pathname);
 		if (pathname === LOGINS_PATH || pathname.startsWith(`${LOGINS_PATH}/`)) {
 			return handleLogins(req, pathname.slice(LOGINS_PATH.length).split("/").slice(1), logins, caller, () => store.mcpCredentialUrls());
@@ -447,41 +482,51 @@ export function createApp(options: AppOptions): App {
 		if ("id" in route) {
 			const thread = store.getThread(route.id);
 			if (thread === null || thread.owner !== principal) return json(404, { error: "not found" });
-			return threadRoute(route, thread, caller, req, server);
+			return threadRoute(route, thread, caller, req, url, server);
 		}
 		switch (route.name) {
 			case "whoami":
-				return json(200, {
-					user: principal,
-					service: { version: SERVICE_VERSION, api: API_VERSION, name: settings.get("service.name") || hostname() },
-					capabilities: CAPABILITIES,
-					limits: {
-						maxMessageBytes: MAX_TEXT_BYTES,
-						maxAnswerBytes: MAX_QUESTION_TEXT_BYTES,
+				return json(
+					200,
+					{
+						user: principal,
+						service: { version: SERVICE_VERSION, api: API_VERSION, name: settings.get("service.name") || hostname() },
+						capabilities: CAPABILITIES,
+						limits: {
+							maxMessageBytes: MAX_TEXT_BYTES,
+							maxAnswerBytes: MAX_QUESTION_TEXT_BYTES,
+							maxUploadBytes: MAX_SOURCE_BYTES,
+							listMax: MAX_LIST_LIMIT,
+							maxTurns: MAX_TURNS,
+						},
+						spend: { todayUSD: store.daySpend(principal, utcDay(new Date())), dayCapUSD: settings.get("policy.spend.dayUSD") },
+						models: (modelIds?.() ?? []).map((id) => ({ id })),
 						maxUploadBytes: MAX_SOURCE_BYTES,
-						listMax: MAX_LIST_LIMIT,
-						maxTurns: MAX_TURNS,
+						defaultModel: models.default,
+						modelPatterns: modelPatterns(models),
+						ompVersion,
+						gitHosts: git.hosts(),
+						github: { app: github?.app.info()?.slug ?? null, signing: github !== undefined && github.signingKey.exists() && settings.get("git.sign") === "ssh" },
+						mcpProxy: options.mcp?.proxy ?? false,
+						mcpLogins: store.mcpCredentialUrls(),
+						vms: store.countVms(principal),
+						threads: store.countThreads(principal),
+						device: caller.device,
+						remote: remote === undefined ? null : { fingerprint: remote.fingerprint },
+						update: { ...(await updateSummary(update)), mode: settings.get("update.mode") },
 					},
-					spend: { todayUSD: store.daySpend(principal, utcDay(new Date())), dayCapUSD: settings.get("policy.spend.dayUSD") },
-					models: (modelIds?.() ?? []).map((id) => ({ id })),
-					maxUploadBytes: MAX_SOURCE_BYTES,
-					defaultModel: models.default,
-					modelPatterns: modelPatterns(models),
-					ompVersion,
-					gitHosts: git.hosts(),
-					github: { app: github?.app.info()?.slug ?? null, signing: github !== undefined && github.signingKey.exists() && settings.get("git.sign") === "ssh" },
-					mcpProxy: options.mcp?.proxy ?? false,
-					mcpLogins: store.mcpCredentialUrls(),
-					vms: store.countVms(principal),
-					threads: store.countThreads(principal),
-					device: caller.device,
-					remote: remote === undefined ? null : { fingerprint: remote.fingerprint },
-					update: { ...(await updateSummary(update)), mode: settings.get("update.mode") },
-				});
+					{},
+					req,
+				);
 			case "list":
 				return json(
 					200,
-					threadListBody(store, principal, new URL(req.url).searchParams, (t) => summaryView(t, store.threadStats(t.id), questionTimeoutSeconds)),
+					threadListBody(store, principal, url.searchParams, (threads) => {
+						const stats = store.threadStatsBatch(threads);
+						return threads.map((t) => summaryView(t, stats.get(t.id) ?? store.threadStats(t.id), questionTimeoutSeconds));
+					}),
+					{},
+					req,
 				);
 			case "create": {
 				const { thread, replayed } = await createThreadIdempotent(store, req, principal, {
@@ -520,8 +565,8 @@ export function createApp(options: AppOptions): App {
 	 * aborts too, and with a body that errors then, so its in-flight request, upload, download and event streams end when
 	 * it is revoked; the server handle is bound to the original request, which is the one Bun knows.
 	 */
-	async function serveCaller(caller: Caller, req: Request, server: ApiServer | undefined): Promise<Response> {
-		if (caller.device === null) return handle(caller, req, server);
+	async function serveCaller(caller: Caller, req: Request, url: URL, server: ApiServer | undefined): Promise<Response> {
+		if (caller.device === null) return handle(caller, req, url, server);
 		const bound: ApiServer = {
 			requestIP: () => server?.requestIP(req) ?? null,
 			timeout: (_request, seconds) => server?.timeout(req, seconds),
@@ -536,7 +581,7 @@ export function createApp(options: AppOptions): App {
 				? new Request(req.url, { method: req.method, headers: req.headers, body: abortableStream(req.body, signal), signal, duplex: "half" })
 				: new Request(req, { signal });
 		try {
-			return await handle(caller, wrapped, bound);
+			return await handle(caller, wrapped, url, bound);
 		} catch (error) {
 			// Whatever failed after the revocation (a body that ended with an error, a cancelled fetch) is the device's 401.
 			throw revoked.aborted ? unauthorized() : error;
@@ -550,24 +595,25 @@ export function createApp(options: AppOptions): App {
 			if (remoteListener && (remote === undefined || address === null || !remote.access.permits(address))) {
 				return json(403, { error: "forbidden" });
 			}
-			const pathname = new URL(req.url).pathname;
+			const url = new URL(req.url);
+			const pathname = url.pathname;
 			if (req.method === "GET" && pathname === HEALTH_PATH) {
 				refreshVmonTag(false);
 				return json(200, healthBody(vmonTag));
 			}
 			if (pairing.isPublic(req.method, pathname)) return pairing.handlePublic(req, pathname, address);
-			const caller = authenticate(req, { apiTokenSha256, store, deviceOnly: remoteListener });
+			const caller = authenticate(req, { apiTokenSha256: ownerTokenDigest, store, deviceOnly: remoteListener });
 			if (caller === null) return json(401, { error: "unauthorized" }, { "WWW-Authenticate": 'Bearer realm="omp-cloud"' });
 			if (caller.device !== null) {
 				store.touchDevice(caller.device.id, address === null ? null : canonicalAddress(address), LAST_SEEN_INTERVAL_MS);
 			}
-			return serveCaller(caller, req, server);
+			return serveCaller(caller, req, url, server);
 		});
 	}
 
 	return {
 		fetch: (req, server) => enter(req, server, false),
 		fetchRemote: (req, server) => enter(req, server, true),
-		fetchAs: (caller, req, server) => respond(() => serveCaller(caller, req, server)),
+		fetchAs: (caller, req, server) => respond(() => serveCaller(caller, req, new URL(req.url), server)),
 	};
 }
