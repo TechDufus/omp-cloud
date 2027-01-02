@@ -1,13 +1,16 @@
 // Adapted from omp-stats' app/Shell.tsx (MIT, Stencil Labs, Inc.; see ../kit/LICENSE).
-import { Lock, LogOut, type LucideIcon, Menu, Monitor, Moon, Sun } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { Lock, LogOut, type LucideIcon, Menu, Monitor, Moon, Search, Sun } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { listThreads } from "../api";
 import { Badge, Dot, type Tone } from "../kit/ui";
 import "./app.css";
+import { CommandPalette, ShortcutsModal } from "./CommandPalette";
 import { NAV, NAV_ITEMS } from "./nav";
-import { messageOf } from "./query";
+import { messageOf, useQuery } from "./query";
 import { navigate, type PageId } from "./route";
 import { NEEDS_FULL_ACCESS, useAccess, useLiveConnected, useSession } from "./session";
 import { type ThemePreference, useThemePreference } from "./theme";
+import { emitToast } from "./toast";
 import { UpdatePill } from "./UpdatePill";
 
 export interface ShellProps {
@@ -39,15 +42,24 @@ const PREFERENCE_LABEL: Record<ThemePreference, string> = {
  */
 export function Shell({ page, children }: ShellProps) {
 	const [menuOpen, setMenuOpen] = useState(false);
+	const [paletteOpen, setPaletteOpen] = useState(false);
+	const [shortcutsOpen, setShortcutsOpen] = useState(false);
 	const { identity } = useSession();
 	const access = useAccess();
 	const scrolled = useScrolled();
-	useShortcuts();
+	const closeMenu = useCallback(() => setMenuOpen(false), []);
+	const togglePalette = useCallback(() => setPaletteOpen(v => !v), []);
+	const toggleShortcuts = useCallback(() => setShortcutsOpen(v => !v), []);
+	useShortcuts({ onPalette: togglePalette, onShortcuts: toggleShortcuts, menuOpen, onCloseMenu: closeMenu });
+
+	// Live attention counts for the Sidebar "Threads" badge (shares the SWR cache with Threads/Overview).
+	const threadSummary = useQuery(["threads"], signal => listThreads(signal), { live: true });
+	const waitingCount = (threadSummary.data ?? []).filter(t => t.phase === "waiting").length;
+	const workingCount = (threadSummary.data ?? []).filter(t => t.phase === "working" || t.phase === "starting").length;
 
 	const go = (hash: string) => {
 		navigate(hash);
 		setMenuOpen(false);
-		window.scrollTo({ top: 0 });
 	};
 
 	return (
@@ -86,10 +98,20 @@ export function Shell({ page, children }: ShellProps) {
 				</div>
 				<div className="topbar-spacer" />
 				<div className="topbar-actions">
+					<button
+						type="button"
+						className="btn topbar-search"
+						data-size="sm"
+						data-variant="ghost"
+						onClick={() => setPaletteOpen(true)}
+						title="Jump to thread or page (⌘K / Ctrl+K)"
+					>
+						<Search size={13} />
+						<span className="topbar-hide-narrow">Jump…</span>
+						<span className="kbd topbar-hide-narrow">⌘K</span>
+					</button>
 					<UpdatePill />
-					<span className="topbar-hide-narrow">
-						<LiveChip />
-					</span>
+					<LiveChip />
 					<AccountMenu />
 					<ThemeToggle />
 				</div>
@@ -111,6 +133,16 @@ export function Shell({ page, children }: ShellProps) {
 							>
 								<item.icon size={15} />
 								<span className="nav-row-label">{item.label}</span>
+								{item.id === "threads" && waitingCount > 0 && (
+									<span title={`${waitingCount} waiting for your answer`}>
+										<Badge tone="warn">{waitingCount}</Badge>
+									</span>
+								)}
+								{item.id === "threads" && waitingCount === 0 && workingCount > 0 && (
+									<span title={`${workingCount} active`}>
+										<Badge tone="accent">{workingCount}</Badge>
+									</span>
+								)}
 								{item.needsFullAccess === true && access === "threads" && (
 									<span className="nav-lock" title={NEEDS_FULL_ACCESS}>
 										<Lock size={12} aria-label={NEEDS_FULL_ACCESS} />
@@ -122,15 +154,17 @@ export function Shell({ page, children }: ShellProps) {
 					</div>
 				))}
 				<div className="sidebar-foot micro">
-					<span>
-						<span className="kbd">G</span> then letter to jump
-					</span>
+					<button type="button" className="sidebar-shortcuts-btn" onClick={() => setShortcutsOpen(true)}>
+						<span className="kbd">⌘K</span> jump · <span className="kbd">?</span> shortcuts
+					</button>
 				</div>
 			</nav>
 
 			<main className="shell-panel">
 				<div className="shell-content">{children}</div>
 			</main>
+			<CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+			<ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 		</>
 	);
 }
@@ -146,7 +180,7 @@ function LiveChip() {
 			title={connected ? "Receiving live updates from the service" : "Lost the live connection to the service; retrying"}
 		>
 			<Dot tone={tone} pulse={connected} />
-			<span>{connected ? "Live" : "Reconnecting"}</span>
+			<span className="topbar-hide-narrow">{connected ? "Live" : "Reconnecting"}</span>
 		</span>
 	);
 }
@@ -159,7 +193,7 @@ function AccountMenu() {
 		setBusy(true);
 		signOut().catch((error: unknown) => {
 			setBusy(false);
-			window.alert(`Sign-out failed: ${messageOf(error)}`);
+			emitToast(`Sign-out failed: ${messageOf(error)}`, "bad");
 		});
 	};
 	const { device } = identity;
@@ -213,11 +247,25 @@ function useScrolled(): boolean {
 	return scrolled;
 }
 
-function useShortcuts(): void {
+function useShortcuts(opts: { onPalette: () => void; onShortcuts: () => void; menuOpen: boolean; onCloseMenu: () => void }): void {
+	const { onPalette, onShortcuts, menuOpen, onCloseMenu } = opts;
 	useEffect(() => {
 		let pendingG = 0;
 		const onKey = (e: KeyboardEvent) => {
-			if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
+			if (e.defaultPrevented) return;
+			if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+				const openModal = document.querySelector('[aria-modal="true"]');
+				if (openModal && openModal.getAttribute("aria-label") !== "Command palette") return;
+				e.preventDefault();
+				onPalette();
+				return;
+			}
+			if (e.key === "Escape" && menuOpen) {
+				e.preventDefault();
+				onCloseMenu();
+				return;
+			}
+			if (e.metaKey || e.ctrlKey || e.altKey) return;
 			const target = e.target;
 			if (
 				target instanceof HTMLElement &&
@@ -229,6 +277,11 @@ function useShortcuts(): void {
 				return;
 			}
 			if (document.querySelector('[aria-modal="true"]')) return;
+			if (e.key === "?") {
+				e.preventDefault();
+				onShortcuts();
+				return;
+			}
 			const key = e.key.toLowerCase();
 			if (pendingG && Date.now() - pendingG < 1200) {
 				pendingG = 0;
@@ -236,7 +289,6 @@ function useShortcuts(): void {
 				if (item) {
 					e.preventDefault();
 					navigate(item.hash);
-					window.scrollTo({ top: 0 });
 				}
 				return;
 			}
@@ -244,5 +296,5 @@ function useShortcuts(): void {
 		};
 		window.addEventListener("keydown", onKey);
 		return () => window.removeEventListener("keydown", onKey);
-	}, []);
+	}, [onPalette, onShortcuts, menuOpen, onCloseMenu]);
 }

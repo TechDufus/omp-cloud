@@ -4,7 +4,7 @@
 
 The HTTP API local omp uses to hand work to the cloud: upload a repository and conversation, follow the thread, send follow-up messages and fetch the result branch. One service runs one kind of agent, omp in a VM built from a template of the owner's omp version.
 
-Every response is JSON with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, except: the two file downloads (`result`, `conversation`), the `diff` without `stat` (`text/plain`), the settings YAML export and the event streams keep those headers but not the JSON body; the `204` answers of the pairing routes have no body; the [dashboard static relay](#dashboard-static-relay) passes on the page's own `Cache-Control`; a [preview](#environments-and-previews) answers with what the VM's own server sent. Errors are `{"error": "<message>"}`; an unexpected failure is `500` `internal error` and is logged by the service.
+Every response is JSON with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, except: the two file downloads (`result`, `conversation`), the `diff` without `stat` (`text/plain`), the settings YAML export and the event streams keep those headers but not the JSON body; the `204` answers of the pairing routes have no body; the [dashboard static relay](#dashboard-static-relay) passes on the page's own `Cache-Control`; a [preview](#environments-and-previews) answers with what the VM's own server sent. JSON responses on negotiable routes carry `Vary: Accept-Encoding`, and bodies of at least 1024 bytes are gzip-compressed (`Content-Encoding: gzip`) when the request's `Accept-Encoding` accepts `gzip`. Errors are `{"error": "<message>"}`; an unexpected failure is `500` `internal error` and is logged by the service.
 
 ## Authentication
 

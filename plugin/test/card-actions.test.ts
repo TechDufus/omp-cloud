@@ -357,6 +357,7 @@ describe("the other buttons run their verbs", () => {
 describe("failures are notifications, never throws", () => {
 	test("a deleted or unknown thread is reported gone", async () => {
 		state.listed = [];
+		state.gone = true;
 		const r = await setup();
 		await press(r, { kind: "reply" }, () => notes(r).length === 1);
 		expect(notes(r)[0]).toBe(`☁ ${SHORT} no longer exists`);

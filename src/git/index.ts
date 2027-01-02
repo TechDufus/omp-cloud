@@ -6,7 +6,7 @@
  * prompts) and, for a configured host, with a credential helper that reads the token from a 0600 file in that
  * directory: the token never reaches argv, the environment, logs or a VM. Failures are scrubbed before they leave.
  */
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { GitHostConfig } from "../config";
 import { GitHubAppNotInstalled, type GitHubApp } from "../github/app";
@@ -203,20 +203,99 @@ function pushFailure(run: Run, remote: string, target: string, timeoutMs: number
 	return `git push failed: ${reasonOf(run.stderr)}`;
 }
 
+/** Max warm bare inspection repos kept in `<tmpDir>/inspect-cache` (evicted LRU when idle). */
+const MAX_INSPECT_CACHE = 8;
+
+interface InspectCacheEntry {
+	key: string;
+	threadId: string;
+	dir: string;
+	repo: string;
+	inUse: number;
+	evicted: boolean;
+}
+
+interface InspectBuild {
+	promise: Promise<InspectCacheEntry>;
+	threadId: string;
+	waiters: number;
+	stale: boolean;
+}
+
+/** Reader-writer lock per bare cache directory: multiple readers run in parallel; writers are exclusive in FIFO order. */
+class CacheRwLock {
+	#readers = 0;
+	#writer = false;
+	readonly #waiters: Array<{ kind: "read" | "write"; wake: () => void }> = [];
+
+	async read<T>(fn: () => Promise<T>): Promise<T> {
+		if (this.#writer || this.#waiters.length > 0) {
+			await new Promise<void>(wake => this.#waiters.push({ kind: "read", wake }));
+		} else {
+			this.#readers++;
+		}
+		try {
+			return await fn();
+		} finally {
+			this.#readers--;
+			this.#drain();
+		}
+	}
+
+	async write<T>(fn: () => Promise<T>): Promise<T> {
+		if (this.#writer || this.#readers > 0 || this.#waiters.length > 0) {
+			await new Promise<void>(wake => this.#waiters.push({ kind: "write", wake }));
+		} else {
+			this.#writer = true;
+		}
+		try {
+			return await fn();
+		} finally {
+			this.#writer = false;
+			this.#drain();
+		}
+	}
+
+	get idle(): boolean {
+		return !this.#writer && this.#readers === 0 && this.#waiters.length === 0;
+	}
+
+	#drain(): void {
+		if (this.#writer || this.#waiters.length === 0) return;
+		if (this.#waiters[0]?.kind === "write") {
+			if (this.#readers > 0) return;
+			this.#writer = true;
+			this.#waiters.shift()!.wake();
+			return;
+		}
+		while (this.#waiters[0]?.kind === "read") {
+			this.#readers++;
+			this.#waiters.shift()!.wake();
+		}
+	}
+}
+
 export class GitService {
 	readonly #cacheDir: string;
 	readonly #tmpDir: string;
+	readonly #emptyHome: string;
+	readonly #inspectCacheDir: string;
 	readonly #hosts: Record<string, GitHostConfig>;
 	readonly #fetchTimeoutMs: number;
 	readonly #pushTimeoutMs: number;
 	readonly #git: string;
 	readonly #secrets: SecretRefs;
 	readonly #github: Pick<GitHubApp, "connected" | "tokenFor"> | undefined;
-	readonly #chains = new Map<string, Promise<void>>();
+	readonly #locks = new Map<string, CacheRwLock>();
+	readonly #inspectEntries = new Map<string, InspectCacheEntry>();
+	readonly #inspectBuilds = new Map<string, InspectBuild>();
+	#emptyHomeReady: Promise<void> | null = null;
 
 	private constructor(options: GitServiceOptions) {
 		this.#cacheDir = join(options.dataDir, "git", "cache");
 		this.#tmpDir = join(options.dataDir, "git", "tmp");
+		this.#emptyHome = join(options.dataDir, "git", "home");
+		this.#inspectCacheDir = join(options.dataDir, "git", "inspect");
 		this.#hosts = options.hosts;
 		this.#fetchTimeoutMs = options.fetchTimeoutSeconds * 1000;
 		this.#pushTimeoutMs = options.pushTimeoutSeconds * 1000;
@@ -229,8 +308,12 @@ export class GitService {
 	static async open(options: GitServiceOptions): Promise<GitService> {
 		const service = new GitService(options);
 		await rm(service.#tmpDir, { recursive: true, force: true });
+		await rm(service.#inspectCacheDir, { recursive: true, force: true });
 		await mkdir(service.#tmpDir, { recursive: true, mode: 0o700 });
+		await mkdir(service.#emptyHome, { recursive: true, mode: 0o700 });
+		await mkdir(service.#inspectCacheDir, { recursive: true, mode: 0o700 });
 		await mkdir(service.#cacheDir, { recursive: true });
+		service.#emptyHomeReady = Promise.resolve();
 		return service;
 	}
 
@@ -303,7 +386,7 @@ export class GitService {
 		const dir = await mkdtemp(join(this.#tmpDir, "compose-"));
 		const path = join(dir, "source.bundle");
 		try {
-			await this.#locked(cache, async () => {
+			await this.#readLocked(cache, async () => {
 				const cached = await Bun.file(join(cache, "HEAD")).exists();
 				const found = cached ? await this.#run(["rev-parse", "--verify", "--quiet", `${threadRef(threadId)}^{commit}`], { cwd: cache, timeoutMs: LOCAL_TIMEOUT_MS }) : null;
 				if (found === null || found.code !== 0) throw new Error(`the git cache holds no handoff of thread ${threadId}`);
@@ -350,24 +433,141 @@ export class GitService {
 	 * (`base`: the base is not available; `result`: the result bundle is unusable), `Error` for local failures.
 	 */
 	async inspect<T>(source: InspectSource, read: (inspection: Inspection) => Promise<T>): Promise<T> {
-		const dir = await mkdtemp(join(this.#tmpDir, "inspect-"));
-		const repo = join(dir, "repo.git");
-		const home = join(dir, "home");
-		const local = { cwd: repo, timeoutMs: LOCAL_TIMEOUT_MS };
-		const inspect = async (): Promise<T> => {
-			await this.#initBare(repo, source.handoffCommit);
-			await mkdir(home);
-			await this.#loadBase(source, repo, local);
-			if (source.resultBundle !== null) {
-				const fetched = await this.#run(["fetch", "--quiet", "--no-tags", resolve(source.resultBundle), `+refs/heads/${source.resultBranch}:${INSPECT_RESULT_REF}`], local);
-				if (fetched.code !== 0) throw new InspectError("result", `the stored result bundle is unusable: ${reasonOf(fetched.stderr)}`);
+		await this.#ensureEmptyHome();
+		const runInspect = async (): Promise<T> => {
+			const entry = await this.#acquireInspectRepo(source);
+			try {
+				return await read(new Inspection(this.#git, entry.repo, this.#emptyHome));
+			} finally {
+				this.#releaseInspectRepo(entry);
 			}
-			return read(new Inspection(this.#git, repo, home));
 		};
+		return source.baseCommit === ""
+			? await runInspect()
+			: await this.#readLocked(this.#cachePath(this.normalize(source.remoteURL), source.handoffCommit), runInspect);
+	}
+
+	/** Acquires (or builds) a warm bare inspection repo keyed by blob inode/size/mtime so repeated /diff, /tree and /files calls skip bundle unpacking. */
+	async #acquireInspectRepo(source: InspectSource): Promise<InspectCacheEntry> {
+		const fileStamp = async (path: string | null): Promise<string> => {
+			if (path === null) return "-";
+			try {
+				const st = await stat(path, { bigint: true });
+				return `${path}:${st.ino}:${st.size}:${st.mtimeNs}`;
+			} catch {
+				return `${path}:missing`;
+			}
+		};
+		const [sourceStamp, resultStamp] = await Promise.all([
+			source.baseCommit === "" ? fileStamp(source.sourceBundle) : Promise.resolve("delta"),
+			fileStamp(source.resultBundle),
+		]);
+		const key = `${source.threadId}|${source.baseCommit}|${source.handoffCommit}|${sourceStamp}|${resultStamp}`;
+
+		const cached = this.#inspectEntries.get(key);
+		if (cached !== undefined && !cached.evicted) {
+			// Refresh LRU order.
+			this.#inspectEntries.delete(key);
+			this.#inspectEntries.set(key, cached);
+			cached.inUse++;
+			return cached;
+		}
+
+		let state = this.#inspectBuilds.get(key);
+		if (state === undefined) {
+			const buildState: InspectBuild = {
+				promise: null as unknown as Promise<InspectCacheEntry>,
+				threadId: source.threadId,
+				waiters: 1,
+				stale: false,
+			};
+			buildState.promise = (async (): Promise<InspectCacheEntry> => {
+				await mkdir(this.#inspectCacheDir, { recursive: true, mode: 0o700 });
+				const dir = await mkdtemp(join(this.#inspectCacheDir, "repo-"));
+				const repo = join(dir, "repo.git");
+				const local = { cwd: repo, timeoutMs: LOCAL_TIMEOUT_MS };
+				try {
+					await this.#initBare(repo, source.handoffCommit);
+					await this.#loadBase(source, repo, local);
+					if (source.resultBundle !== null) {
+						const fetched = await this.#run(
+							["fetch", "--quiet", "--no-tags", resolve(source.resultBundle), `+refs/heads/${source.resultBranch}:${INSPECT_RESULT_REF}`],
+							local,
+						);
+						if (fetched.code !== 0) throw new InspectError("result", `the stored result bundle is unusable: ${reasonOf(fetched.stderr)}`);
+					}
+					// Transfer all waiting callers' refcounts synchronously before exposing or trimming the cache.
+					const entry: InspectCacheEntry = {
+						key,
+						threadId: source.threadId,
+						dir,
+						repo,
+						inUse: buildState.waiters,
+						evicted: buildState.stale,
+					};
+					if (!buildState.stale) {
+						// Evict any superseded entry for the same thread.
+						for (const [oldKey, old] of this.#inspectEntries) {
+							if (old.threadId === source.threadId && oldKey !== key) {
+								this.#evictInspectEntry(oldKey, old);
+							}
+						}
+						this.#inspectEntries.set(key, entry);
+						this.#trimInspectCache();
+					}
+					return entry;
+				} catch (error) {
+					await rm(dir, { recursive: true, force: true });
+					throw error;
+				} finally {
+					if (this.#inspectBuilds.get(key) === buildState) this.#inspectBuilds.delete(key);
+				}
+			})();
+			state = buildState;
+			this.#inspectBuilds.set(key, buildState);
+		} else {
+			state.waiters++;
+		}
 		try {
-			return source.baseCommit === "" ? await inspect() : await this.#locked(this.#cachePath(this.normalize(source.remoteURL), source.handoffCommit), inspect);
-		} finally {
-			await rm(dir, { recursive: true, force: true });
+			return await state.promise;
+		} catch (error) {
+			state.waiters = Math.max(0, state.waiters - 1);
+			throw error;
+		}
+	}
+
+	#releaseInspectRepo(entry: InspectCacheEntry): void {
+		entry.inUse = Math.max(0, entry.inUse - 1);
+		if (entry.inUse === 0) {
+			if (entry.evicted) {
+				void rm(entry.dir, { recursive: true, force: true }).catch(() => undefined);
+			} else {
+				this.#trimInspectCache();
+			}
+		}
+	}
+
+	#evictInspectEntry(key: string, entry: InspectCacheEntry): void {
+		this.#inspectEntries.delete(key);
+		entry.evicted = true;
+		if (entry.inUse === 0) {
+			void rm(entry.dir, { recursive: true, force: true }).catch(() => undefined);
+		}
+	}
+
+	#trimInspectCache(): void {
+		for (const [key, entry] of this.#inspectEntries) {
+			if (this.#inspectEntries.size <= MAX_INSPECT_CACHE) break;
+			if (entry.inUse === 0) this.#evictInspectEntry(key, entry);
+		}
+	}
+
+	#evictInspectThread(threadId: string): void {
+		for (const build of this.#inspectBuilds.values()) {
+			if (build.threadId === threadId) build.stale = true;
+		}
+		for (const [key, entry] of this.#inspectEntries) {
+			if (entry.threadId === threadId) this.#evictInspectEntry(key, entry);
 		}
 	}
 
@@ -408,7 +608,7 @@ export class GitService {
 			return { bundlePath, head: signed.head, rewritten: signed.rewritten, dispose: () => rm(dir, { recursive: true, force: true }) };
 		};
 		try {
-			const result = input.baseCommit === "" ? await sign() : await this.#locked(this.#cachePath(this.normalize(input.remoteURL), input.handoffCommit), sign);
+			const result = input.baseCommit === "" ? await sign() : await this.#readLocked(this.#cachePath(this.normalize(input.remoteURL), input.handoffCommit), sign);
 			if (result === null) await rm(dir, { recursive: true, force: true });
 			return result;
 		} catch (error) {
@@ -423,6 +623,8 @@ export class GitService {
 	 * one. Throws `InspectError` (`base`) when the base is not available, `Error` for local failures.
 	 */
 	async fileHashes(input: FileHashesInput): Promise<Record<string, string | null>> {
+		const hashes: Record<string, string | null> = {};
+		if (input.paths.length === 0) return hashes;
 		const dir = await mkdtemp(join(this.#tmpDir, "hashes-"));
 		const repo = join(dir, "repo.git");
 		const local = { cwd: repo, timeoutMs: LOCAL_TIMEOUT_MS };
@@ -430,15 +632,43 @@ export class GitService {
 			await this.#initBare(repo, input.commit);
 			const source: InspectSource = { threadId: input.threadId, remoteURL: input.remoteURL, baseCommit: input.baseCommit, handoffCommit: input.commit, sourceBundle: input.sourceBundle, resultBundle: null, resultBranch: "" };
 			await this.#loadBase(source, repo, local);
-			const hashes: Record<string, string | null> = {};
+			// Single git cat-file --batch call hashes all requested blobs in one process instead of N spawns.
+			const queryPaths: string[] = [];
 			for (const path of input.paths) {
-				const read = await this.#runRaw(["cat-file", "blob", `${input.commit}:${path}`], local);
-				hashes[path] = read.code === 0 ? new Bun.CryptoHasher("sha256").update(read.stdout).digest("hex") : null;
+				hashes[path] = null;
+				if (!/[\0\r\n]/.test(path)) queryPaths.push(path);
+			}
+			if (queryPaths.length === 0) return hashes;
+			const batchInput = Buffer.from(queryPaths.map((p) => `${input.commit}:${p}\n`).join(""), "utf8");
+			const done = await this.#runRaw(["cat-file", "--batch"], { cwd: repo, input: batchInput, timeoutMs: LOCAL_TIMEOUT_MS });
+			if (done.code !== 0) throw new Error(`git cat-file failed: ${reasonOf(done.stderr)}`);
+			const out = Buffer.from(done.stdout);
+			let pos = 0;
+			for (const path of queryPaths) {
+				const nl = out.indexOf(10, pos);
+				if (nl === -1) break;
+				const header = out.subarray(pos, nl).toString("utf8");
+				pos = nl + 1;
+				const parts = header.split(" ");
+				if (parts.length !== 3) {
+					// e.g. "<rev> missing", "<rev> ambiguous", "<rev> excluded"
+					hashes[path] = null;
+					continue;
+				}
+				const type = parts[1];
+				const size = Number(parts[2]);
+				if (!Number.isInteger(size) || size < 0 || pos + size > out.length) {
+					hashes[path] = null;
+					break;
+				}
+				const body = out.subarray(pos, pos + size);
+				pos += size + 1; // trailing LF after object payload
+				hashes[path] = type === "blob" ? new Bun.CryptoHasher("sha256").update(body).digest("hex") : null;
 			}
 			return hashes;
 		};
 		try {
-			return input.baseCommit === "" ? await hash() : await this.#locked(this.#cachePath(this.normalize(input.remoteURL), input.commit), hash);
+			return input.baseCommit === "" ? await hash() : await this.#readLocked(this.#cachePath(this.normalize(input.remoteURL), input.commit), hash);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}
@@ -511,6 +741,7 @@ export class GitService {
 
 	/** Drops the thread's refs from every cache and lets git collect what only they held. */
 	async forget(threadId: string): Promise<void> {
+		this.#evictInspectThread(threadId);
 		let names: string[];
 		try {
 			names = await readdir(this.#cacheDir);
@@ -521,6 +752,15 @@ export class GitService {
 		for (const name of names.filter(n => n.endsWith(".git"))) {
 			const cache = join(this.#cacheDir, name);
 			await this.#locked(cache, async () => {
+				// Evict again under the cache lock so no concurrent inspect build survives past gc.
+				this.#evictInspectThread(threadId);
+				// Fast skip inside the lock: if neither loose refs dir nor packed-refs mentions this thread, avoid spawning git.
+				const looseDir = join(cache, "refs", "omp-cloud", "threads", threadId);
+				const hasLoose = await stat(looseDir).then(() => true, () => false);
+				if (!hasLoose) {
+					const packed = Bun.file(join(cache, "packed-refs"));
+					if (!(await packed.exists()) || !(await packed.text()).includes(`refs/omp-cloud/threads/${threadId}/`)) return;
+				}
 				const listed = await this.#ok(["for-each-ref", "--format=%(refname)", `refs/omp-cloud/threads/${threadId}/`], { cwd: cache, timeoutMs: LOCAL_TIMEOUT_MS });
 				const refs = listed.split("\n").filter(ref => ref !== "");
 				for (const ref of refs) await this.#ok(["update-ref", "-d", ref], { cwd: cache, timeoutMs: LOCAL_TIMEOUT_MS });
@@ -552,28 +792,49 @@ export class GitService {
 		await this.#ok([...init, "--bare", "--quiet", path], { timeoutMs: LOCAL_TIMEOUT_MS });
 	}
 
-	/** Runs `fn` after every earlier operation on the same cache finished. */
+	#lockOf(cache: string): CacheRwLock {
+		let lock = this.#locks.get(cache);
+		if (lock === undefined) {
+			lock = new CacheRwLock();
+			this.#locks.set(cache, lock);
+		}
+		return lock;
+	}
+
+	/** Exclusive lock for mutating cache operations (`prepare`, `push`, `forget`). */
 	async #locked<T>(cache: string, fn: () => Promise<T>): Promise<T> {
-		const run = (this.#chains.get(cache) ?? Promise.resolve()).then(fn);
-		const tail = run.then(
-			() => undefined,
-			() => undefined,
-		);
-		this.#chains.set(cache, tail);
+		const lock = this.#lockOf(cache);
 		try {
-			return await run;
+			return await lock.write(fn);
 		} finally {
-			if (this.#chains.get(cache) === tail) this.#chains.delete(cache);
+			if (lock.idle && this.#locks.get(cache) === lock) this.#locks.delete(cache);
 		}
 	}
 
-	/** Brings `repo.baseCommit` into the cache: its branch first, then the bare commit when the branch no longer has it. */
+	/** Shared read lock for read-only cache consumers (`inspect`, `composeSource`, `fileHashes`, `signResult`). */
+	async #readLocked<T>(cache: string, fn: () => Promise<T>): Promise<T> {
+		const lock = this.#lockOf(cache);
+		try {
+			return await lock.read(fn);
+		} finally {
+			if (lock.idle && this.#locks.get(cache) === lock) this.#locks.delete(cache);
+		}
+	}
+
+	/** Brings `repo.baseCommit` into the cache: fast-paths if already an ancestor of the fetched base branch ref, else fetches branch then bare commit. */
 	async #fetchBase(cache: string, url: string, repo: RepoRef): Promise<void> {
 		const branch = `refs/heads/${repo.baseRef}`;
 		const valid = await this.#run(["check-ref-format", branch], { cwd: cache, timeoutMs: LOCAL_TIMEOUT_MS });
 		if (valid.code !== 0) throw new GitError("base", `repo.baseRef ${JSON.stringify(repo.baseRef.slice(0, 100))} is not a branch name`);
+		const baseRef = `refs/omp-cloud/base/${repo.baseRef}`;
+		// Cryptographic fast path: baseRef is only ever written by a real fetch from this remote.
+		if (
+			(await this.#run(["merge-base", "--is-ancestor", repo.baseCommit, baseRef], { cwd: cache, timeoutMs: LOCAL_TIMEOUT_MS })).code === 0
+		) {
+			return;
+		}
 		const options = { cwd: cache, remote: url, timeoutMs: this.#fetchTimeoutMs };
-		const byBranch = await this.#run(["fetch", "--quiet", "--no-tags", url, `+${branch}:refs/omp-cloud/base/${repo.baseRef}`], options);
+		const byBranch = await this.#run(["fetch", "--quiet", "--no-tags", url, `+${branch}:${baseRef}`], options);
 		let reason = byBranch.code === 0 ? "" : reasonOf(byBranch.stderr);
 		const has = async (): Promise<boolean> =>
 			(await this.#run(["cat-file", "-e", `${repo.baseCommit}^{commit}`], { cwd: cache, timeoutMs: LOCAL_TIMEOUT_MS })).code === 0;
@@ -585,6 +846,13 @@ export class GitService {
 		throw new GitError("base", `the base commit ${repo.baseCommit} is not on ${url}${why}`);
 	}
 
+	async #ensureEmptyHome(): Promise<void> {
+		if (this.#emptyHomeReady === null) {
+			this.#emptyHomeReady = mkdir(this.#emptyHome, { recursive: true, mode: 0o700 }).then(() => undefined);
+		}
+		await this.#emptyHomeReady;
+	}
+
 	/** Runs git and returns its stdout; a non-zero exit throws `Error` with git's scrubbed last line. */
 	async #ok(args: string[], options: RunOptions): Promise<string> {
 		const result = await this.#run(args, options);
@@ -594,7 +862,14 @@ export class GitService {
 
 	/** Runs git for the network and the cache: scrubbed text out, the credential of the remote's host (or the GitHub App) when `options.remote` is set. */
 	async #run(args: string[], options: RunOptions): Promise<Run> {
-		const home = await mkdtemp(join(this.#tmpDir, "run-"));
+		const needsPrivateHome = options.remote !== undefined;
+		let home: string;
+		if (needsPrivateHome) {
+			home = await mkdtemp(join(this.#tmpDir, "run-"));
+		} else {
+			await this.#ensureEmptyHome();
+			home = this.#emptyHome;
+		}
 		const env = this.#env(home);
 		const config: string[] = [];
 		const secrets: string[] = [];
@@ -632,7 +907,7 @@ export class GitService {
 			const done = await this.#spawn(args, env, options, config);
 			return { code: done.code, stdout: scrub(new TextDecoder().decode(done.stdout), secrets), stderr: scrub(done.stderr, secrets) };
 		} finally {
-			await rm(home, { recursive: true, force: true });
+			if (needsPrivateHome) await rm(home, { recursive: true, force: true });
 		}
 	}
 
@@ -641,12 +916,8 @@ export class GitService {
 	 * and stdout is returned as it is (a commit's bytes must not be scrubbed or decoded).
 	 */
 	async #runRaw(args: string[], options: { cwd: string; input?: Uint8Array; timeoutMs: number }): Promise<{ code: number; stdout: Uint8Array; stderr: string }> {
-		const home = await mkdtemp(join(this.#tmpDir, "run-"));
-		try {
-			return await this.#spawn(args, this.#env(home), options);
-		} finally {
-			await rm(home, { recursive: true, force: true });
-		}
+		await this.#ensureEmptyHome();
+		return this.#spawn(args, this.#env(this.#emptyHome), options);
 	}
 
 	/** The environment of every git call: a private HOME, no system or global config, no prompts. */
@@ -661,22 +932,33 @@ export class GitService {
 		};
 	}
 
-	/** Spawns git and waits at most `options.timeoutMs`; a call that outlives it is killed and answers exit code 124. */
+	/** Spawns git and waits at most `options.timeoutMs`; a call that outlives it kills the whole process group and answers exit code 124. */
 	async #spawn(
 		args: string[],
 		env: Record<string, string>,
 		options: { cwd?: string; input?: Uint8Array; timeoutMs: number },
 		config: string[] = [],
 	): Promise<{ code: number; stdout: Uint8Array; stderr: string }> {
-		const proc = Bun.spawn([this.#git, ...config, ...args], { cwd: options.cwd, env, stdin: options.input ?? "ignore", stdout: "pipe", stderr: "pipe" });
+		const proc = Bun.spawn([this.#git, ...config, ...args], {
+			cwd: options.cwd,
+			env,
+			stdin: options.input ?? "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			detached: true,
+		});
 		const output = Promise.all([new Response(proc.stdout).bytes(), proc.stderr.text(), proc.exited]);
 		// Read errors after the deadline have nobody to report to.
 		output.catch(() => undefined);
 		let timer: Timer | undefined;
-		// git-remote-https and index-pack inherit the pipes and outlive a killed git: the deadline must not wait for them.
+		// git-remote-https and index-pack inherit the pipes and outlive a killed git: kill the process group and do not wait for them.
 		const deadline = new Promise<null>(resolve => {
 			timer = setTimeout(() => {
-				proc.kill("SIGKILL");
+				try {
+					process.kill(-proc.pid, "SIGKILL");
+				} catch {
+					proc.kill("SIGKILL");
+				}
 				resolve(null);
 			}, options.timeoutMs);
 		});

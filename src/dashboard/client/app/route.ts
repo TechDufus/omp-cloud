@@ -1,5 +1,5 @@
 /** The hash router: `#/`, `#/threads`, `#/threads/<id>`, `#/spend`, `#/vms`, `#/devices`, `#/logins`, `#/github`, `#/secrets`, `#/settings`. */
-import { useMemo, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 
 export type PageId = "overview" | "threads" | "spend" | "vms" | "devices" | "logins" | "github" | "secrets" | "settings";
 
@@ -35,6 +35,9 @@ function subscribe(callback: () => void): () => void {
 
 export function useRoute(): Route {
 	const hash = useSyncExternalStore(subscribe, () => window.location.hash);
+	useEffect(() => {
+		window.scrollTo({ top: 0 });
+	}, [hash]);
 	return useMemo(() => parseHash(hash), [hash]);
 }
 

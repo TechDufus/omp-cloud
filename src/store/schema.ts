@@ -314,4 +314,14 @@ export const MIGRATIONS: readonly string[] = [
 	UPDATE devices SET access = 'full' WHERE id NOT IN (SELECT device_id FROM pairing_offers WHERE device_id IS NOT NULL);
 	ALTER TABLE pairing_offers ADD COLUMN access TEXT NOT NULL DEFAULT 'threads';
 	`,
+	// 18: hot-path query indexes for event lookups, spend scans, lifecycle sweeps, open turns, pairing offers and device revocation.
+	`
+	CREATE INDEX events_by_thread_kind_seq ON events (thread_id, kind, seq DESC);
+	CREATE INDEX events_by_thread_turn_seq ON events (thread_id, turn_id, seq DESC) WHERE turn_id IS NOT NULL;
+	CREATE INDEX turns_by_completed_at ON turns (completed_at) WHERE usage IS NOT NULL AND completed_at IS NOT NULL;
+	CREATE INDEX threads_by_phase_activity ON threads (phase, archived_at, last_activity_at) WHERE deleted_at IS NULL;
+	CREATE INDEX turns_open_by_state ON turns (state, thread_id) WHERE state IN ('queued', 'running');
+	CREATE INDEX pairing_offers_live ON pairing_offers (owner, status, expires_at);
+	CREATE INDEX turns_first_by_sender ON turns (sent_by, thread_id) WHERE id = 1;
+	`,
 ];

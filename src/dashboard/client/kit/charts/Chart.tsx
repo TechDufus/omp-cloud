@@ -8,7 +8,7 @@
  * categorical axes (hour of day, model names).
  */
 
-import { Fragment, type ReactNode, useId, useMemo, useState } from "react";
+import { Fragment, type ReactNode, useId, useMemo, useRef, useState } from "react";
 import { formatCompact } from "../data/formatters";
 import type { ChartKind, ChartSeries, ReferenceLine } from "./types";
 import { useWidth } from "./useWidth";
@@ -126,8 +126,18 @@ export function Chart({
 	const barW = Math.max(1, Math.min(56, slotW * (slotW > 6 ? 0.72 : 0.9)));
 	const tickEvery = Math.max(1, Math.ceil(slots / Math.max(1, Math.floor(plotW / MIN_TICK_SPACING))));
 
-	const onMove = (event: React.PointerEvent<SVGRectElement>) => {
+	const boxRef = useRef<{ left: number; width: number } | null>(null);
+	const onEnter = (event: React.PointerEvent<SVGRectElement>) => {
 		const box = event.currentTarget.getBoundingClientRect();
+		boxRef.current = { left: box.left, width: box.width };
+	};
+	const onMove = (event: React.PointerEvent<SVGRectElement>) => {
+		let box = boxRef.current;
+		if (!box || box.width <= 0) {
+			const r = event.currentTarget.getBoundingClientRect();
+			box = { left: r.left, width: r.width };
+			boxRef.current = box;
+		}
 		const i = Math.floor((event.clientX - box.left) / (box.width / slots));
 		setHover(i >= 0 && i < slots ? i : null);
 	};
@@ -310,8 +320,12 @@ export function Chart({
 						width={plotW}
 						height={plotH}
 						fill="transparent"
+						onPointerEnter={onEnter}
 						onPointerMove={onMove}
-						onPointerLeave={() => setHover(null)}
+						onPointerLeave={() => {
+							boxRef.current = null;
+							setHover(null);
+						}}
 						onClick={onSelect && hover !== null ? () => onSelect(hover) : undefined}
 						style={{ cursor: onSelect ? "pointer" : "crosshair" }}
 					/>

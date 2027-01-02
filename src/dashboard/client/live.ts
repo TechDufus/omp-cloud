@@ -56,7 +56,12 @@ export function startLive(signedOut: () => void): Live {
 			for (const listener of reconnects) listener();
 		};
 		current.onmessage = message => {
-			const event = JSON.parse(message.data) as GlobalEvent | GlobalDeletion;
+			let event: GlobalEvent | GlobalDeletion;
+			try {
+				event = JSON.parse(message.data) as GlobalEvent | GlobalDeletion;
+			} catch {
+				return;
+			}
 			for (const listener of listeners) listener(event);
 		};
 		current.onerror = () => {

@@ -10,10 +10,52 @@
 	min-width: 0;
 }
 
-/* Every repository's table shares one fixed layout: the Thread column takes the rest, long text is cut with an ellipsis. */
+/* Every repository's table shares one fixed layout, adapting cleanly on narrow and Tern-docked panes. */
 .threads-group .table {
 	table-layout: fixed;
-	min-width: 980px;
+	width: 100%;
+	min-width: 1040px;
+}
+
+@media (max-width: 1280px) {
+	.threads-group .table {
+		min-width: 840px;
+	}
+	.threads-group .table th:nth-child(4),
+	.threads-group .table td:nth-child(4),
+	.threads-group .table th:nth-child(6),
+	.threads-group .table td:nth-child(6) {
+		display: none;
+	}
+}
+
+@media (max-width: 980px) {
+	.threads-group .table {
+		min-width: 0;
+	}
+	.threads-group .table th:nth-child(3),
+	.threads-group .table td:nth-child(3),
+	.threads-group .table th:nth-child(7),
+	.threads-group .table td:nth-child(7) {
+		display: none;
+	}
+}
+
+.threads-toolbar {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.threads-row-link {
+	display: block;
+	color: inherit;
+	text-decoration: none;
+}
+
+.threads-row-link:hover .cell-primary {
+	color: var(--accent);
 }
 
 .threads-group .table td {
@@ -316,4 +358,153 @@
 
 .threads-event[data-lifecycle="true"] .threads-event-text {
 	color: var(--ink-1);
+}
+
+/* Copy pill in ThreadDetail header */
+.copy-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 2px 7px;
+	border-radius: 6px;
+	border: 1px solid var(--line-2);
+	background: var(--raised);
+	color: var(--ink-2);
+	font-size: 12px;
+	cursor: pointer;
+	transition: border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+
+.copy-pill:hover {
+	border-color: var(--line-4);
+	color: var(--ink-1);
+}
+
+/* Streaming reply blinking cursor */
+.threads-streaming {
+	position: relative;
+}
+
+.stream-cursor {
+	display: inline-block;
+	width: 7px;
+	height: 14px;
+	margin-left: 3px;
+	vertical-align: -2px;
+	border-radius: 2px;
+	background: var(--accent);
+	animation: stream-blink 900ms steps(2, start) infinite;
+}
+
+@keyframes stream-blink {
+	50% {
+		opacity: 0;
+	}
+}
+
+/* Built-in Diff Inspector */
+.diff-shell {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.diff-files {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	max-height: 220px;
+	overflow-y: auto;
+	padding: 4px;
+	border: 1px solid var(--line-2);
+	border-radius: var(--r-control);
+	background: var(--raised);
+}
+
+.diff-file-btn {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	width: 100%;
+	padding: 6px 8px;
+	border: 0;
+	border-radius: 6px;
+	background: transparent;
+	color: var(--ink-1);
+	font-size: 12.5px;
+	text-align: left;
+	cursor: pointer;
+}
+
+.diff-file-btn:hover {
+	background: var(--hover);
+}
+
+.diff-file-btn[data-active="true"] {
+	background: var(--accent-soft);
+}
+
+.diff-file-path {
+	flex: 1;
+	min-width: 0;
+}
+
+.diff-file-counts {
+	flex: none;
+	font-size: 11.5px;
+}
+
+.diff-add {
+	color: var(--ok);
+}
+
+.diff-del {
+	color: var(--bad);
+}
+
+.diff-viewer {
+	min-width: 0;
+}
+
+.diff-truncated {
+	margin-bottom: 6px;
+	color: var(--warn);
+}
+
+.diff-code {
+	margin: 0;
+	padding: 8px 0;
+	max-height: 460px;
+	overflow: auto;
+	border: 1px solid var(--line-2);
+	border-radius: var(--r-control);
+	background: var(--raised);
+	font-family: var(--font-mono);
+	font-size: 12px;
+	line-height: 1.48;
+}
+
+.diff-line {
+	padding: 0 12px;
+	white-space: pre;
+}
+
+.diff-meta {
+	color: var(--ink-3);
+	font-weight: 600;
+}
+
+.diff-hunk {
+	color: var(--accent);
+	background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.diff-line-add {
+	color: var(--ok);
+	background: color-mix(in srgb, var(--ok) 10%, transparent);
+}
+
+.diff-line-del {
+	color: var(--bad);
+	background: color-mix(in srgb, var(--bad) 10%, transparent);
 }
