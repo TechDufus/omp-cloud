@@ -761,6 +761,18 @@ describe("runSystem: uninstall", () => {
 		expect(h.report().steps.at(-1)).toMatchObject({ id: "system.uninstall.purge", status: "skipped" });
 	});
 
+	test("--purge after a unit that will not disable keeps vmon, its data, the record and the system user, and says so", async () => {
+		await installed();
+		const h = host({ vmmUserExists: true, respond: (argv) => (argv[1] === "disable" ? { code: 1, stderr: "busy" } : undefined) });
+		expect(await runSystem(["--uninstall", "--purge"], h.deps)).toBe(1);
+		for (const path of ["/opt/vmon/vmon", "/opt/vmon.prev/vmon", "/etc/vmon/env", "/var/lib/vmon/raft/x", SETUP_RECORD, "/etc/systemd/system/vmon.service"]) expect(await exists(path)).toBe(true);
+		expect(h.runner.lines().some((line) => line.startsWith("userdel"))).toBe(false);
+		expect(h.report().steps.find((step) => step.id === "system.uninstall.units")?.status).toBe("failed");
+		const last = h.report().steps.at(-1);
+		expect(last).toMatchObject({ id: "system.uninstall.purge", status: "skipped" });
+		expect(last?.detail).toContain("an earlier step failed");
+	});
+
 	test("a unit that will not disable stops the uninstall before the rule and helper are removed", async () => {
 		await installed();
 		const h = host({ respond: (argv) => (argv[1] === "disable" ? { code: 1, stderr: "busy" } : undefined) });
