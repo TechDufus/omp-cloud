@@ -16,12 +16,13 @@ function parseUrl(raw: string): URL | null {
 /**
  * The host a remote names, lower-case: an http(s) URL's `host` (with `:port` when it is not the scheme's default),
  * the bare host of an ssh URL or of scp syntax (their port is not the https port); `""` for anything else.
+ * The URL parser lower-cases the host of http(s) only, so the ssh schemes are lower-cased here.
  */
 export function remoteHostOf(raw: string): string {
 	const url = parseUrl(raw);
 	if (url !== null) {
 		if (url.protocol === "http:" || url.protocol === "https:") return url.host;
-		return SSH_SCHEMES.includes(url.protocol) ? url.hostname : "";
+		return SSH_SCHEMES.includes(url.protocol) ? url.hostname.toLowerCase() : "";
 	}
 	return SCP_FORM.exec(raw)?.[2]?.toLowerCase() ?? "";
 }
@@ -34,7 +35,8 @@ export function remoteHostOf(raw: string): string {
 export function normalizeRemote(raw: string, hosts: readonly string[]): string {
 	const url = parseUrl(raw);
 	if (url !== null) {
-		if (SSH_SCHEMES.includes(url.protocol) && hosts.includes(url.hostname)) return `https://${url.hostname}${url.pathname}${url.search}`;
+		const host = url.hostname.toLowerCase();
+		if (SSH_SCHEMES.includes(url.protocol) && hosts.includes(host)) return `https://${host}${url.pathname}${url.search}`;
 		url.username = "";
 		url.password = "";
 		return url.href;
