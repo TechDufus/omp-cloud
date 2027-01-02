@@ -43,19 +43,24 @@ export interface SetupContext {
 	health: HealthDeps;
 	reporter: Reporter;
 	io: LoginIo;
-	/** Asks a yes/no question (default yes); false when declined. */
-	confirm(question: string): Promise<boolean>;
+	/** Asks a yes/no question; `defaultYes` is what Enter alone means (`[Y/n]` or `[y/N]` in the question). False when declined. */
+	confirm(question: string, defaultYes: boolean): Promise<boolean>;
 	hostOmp(env: Record<string, string | undefined>): Promise<HostOmp>;
 	/** Where the `--json` report goes (process stdout). */
 	stdout(text: string): void;
 	parts: SetupParts;
 }
 
-async function askYesNo(question: string): Promise<boolean> {
+/** Whether the line typed at a yes/no prompt means yes: `y` or `yes`, or an empty line when the default is yes. Anything else is no. */
+export function answerIsYes(line: string, defaultYes: boolean): boolean {
+	const answer = line.trim().toLowerCase();
+	return answer === "" ? defaultYes : answer === "y" || answer === "yes";
+}
+
+async function askYesNo(question: string, defaultYes: boolean): Promise<boolean> {
 	const lines = createInterface({ input: process.stdin, output: process.stderr });
 	try {
-		const answer = (await lines.question(`${question} `)).trim().toLowerCase();
-		return answer === "" || answer === "y" || answer === "yes";
+		return answerIsYes(await lines.question(`${question} `), defaultYes);
 	} finally {
 		lines.close();
 	}

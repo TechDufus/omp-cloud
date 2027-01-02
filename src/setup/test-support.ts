@@ -6,7 +6,7 @@ import { MIN_OMP_VERSION } from "./preflight";
 import { renderNodeVmonUnit, SYSTEM_UNIT_DIR, VMON_UNIT } from "./system-units";
 import type { CommandOptions, CommandResult, CommandRunner } from "../update/system";
 import { setupPaths } from "./config";
-import type { SetupContext, SetupParts } from "./context";
+import { answerIsYes, type SetupContext, type SetupParts } from "./context";
 import type { HealthDeps } from "./health";
 import type { PluginOptions } from "./plugin";
 import type { SelfCommand } from "./root";
@@ -146,7 +146,8 @@ export interface RigOptions {
 	compiled?: boolean;
 	uid?: number;
 	stdinIsTty?: boolean;
-	answer?: boolean;
+	/** The line typed at the `Continue?` prompt (default `y`); an empty string is Enter alone, which takes the prompt's default. */
+	typed?: string;
 	missingTools?: string[];
 	omp?: typeof OMP | null;
 	pluginSteps?: StepResult[];
@@ -234,9 +235,9 @@ export async function rig(dir: string, options: RigOptions = {}): Promise<TestRi
 		health: vmon.health,
 		reporter: new Reporter({ out: (text) => void out.push(text), err: (text) => void err.push(text), color: false }),
 		io: { print: () => {}, interactive: true, ask: async () => null },
-		confirm: async (question) => {
+		confirm: async (question, defaultYes) => {
 			asked.push(question);
-			return options.answer ?? true;
+			return answerIsYes(options.typed ?? "y", defaultYes);
 		},
 		hostOmp: currentOmp,
 		stdout: (text) => void stdout.push(text),

@@ -104,7 +104,7 @@ describe("refusals", () => {
 	});
 
 	test("declining the plan changes nothing", async () => {
-		const { rig: testRig, code } = await run({ answer: false });
+		const { rig: testRig, code } = await run({ typed: "n" });
 		expect(code).toBe(1);
 		expect(testRig.asked).toEqual(["Continue? [Y/n]"]);
 		expect(sudoCalls(testRig)).toEqual([]);

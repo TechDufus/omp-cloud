@@ -230,10 +230,21 @@ describe("refusals", () => {
 	});
 
 	test("declined: nothing is removed", async () => {
-		const testRig = await installedHost({ answer: false });
+		const testRig = await installedHost({ typed: "n" });
 		expect(await runUninstall(args(), testRig.ctx)).toBe(1);
 		expect(testRig.asked).toEqual(["Continue? [y/N]"]);
 		expect(await exists(join(testRig.ctx.paths.unitDir, "omp-cloud.service"))).toBe(true);
+	});
+
+	test("Enter alone at [y/N] declines, even with --purge: no command runs and nothing is removed", async () => {
+		const testRig = await installedHost({ typed: "" });
+		expect(await runUninstall(args("--purge"), testRig.ctx)).toBe(1);
+		expect(testRig.asked).toEqual(["Continue? [y/N]"]);
+		expect(testRig.err.join("")).toContain("nothing was removed");
+		expect(testRig.host.calls).toEqual([]);
+		expect(await exists(join(testRig.ctx.paths.unitDir, "omp-cloud.service"))).toBe(true);
+		expect(await exists(testRig.ctx.paths.serviceJson)).toBe(true);
+		expect(await exists(join(testRig.ctx.paths.dataDir, "store.db"))).toBe(true);
 	});
 
 	test("sudo that needs a password and no terminal stops first and prints the root command", async () => {
