@@ -6,12 +6,28 @@ Each section opens with a one- or two-sentence summary, then groups its entries 
 
 ## Unreleased
 
-Repositories that use git's SHA-256 object format can be handed off.
+Repositories that use git's SHA-256 object format can be handed off, the service, git inspection, VM startup and plugin handoffs are substantially faster end to end, and the dashboard adds live streaming replies, an inline diff inspector, instant search and a command palette.
+
+### Added
+
+- **Live streaming replies and inline diff inspection in the dashboard.** Opening a running thread on the dashboard streams the agent's reply live via `events.text` (`?text=1`), and any thread with a result includes an inline Changes card listing modified files and colorized unified diffs without downloading raw bundles.
+- **Dashboard command palette (`⌘K` / `Ctrl+K`), instant search, shortcuts (`?`), and live attention badges.** Press `⌘K` / `Ctrl+K` to jump to any thread, page or action, `/` to filter threads by name, title, ID, repository, branch or model, and `?` for the keyboard shortcut sheet; the sidebar's Threads item shows live waiting and active counts.
+- **Interrupt & send, copy buttons, and turn controls in ThreadDetail.** Active threads support both Queue and Interrupt & send (`⌘Enter` / `Ctrl+Enter` sends on macOS and Linux), header and code-block copy buttons copy thread IDs, `/cloud pull` commands and snippets with toast feedback, collapsed turns lazy-mount with Expand/Collapse All, and truncated prompts offer a Show full prompt button.
+
+### Changed
+
+- **SQLite, HTTP API and SSE hot-path overhaul.** The store now runs WAL with `PRAGMA synchronous = NORMAL`, enlarged page cache, memory-mapped I/O, composite hot-path indexes, batched event inserts without redundant `settle()` scans, single-pass `spend()` and `threadCost()`, batched `GET /api/v1/threads` queries (3–5 queries instead of ~10 per thread), pull-based backpressured SSE backlog replay, SQL-filtered JSON events, and gzip compression on API responses.
+- **Git inspection, locking and signing acceleration.** `git.inspect` reuses a bounded LRU of warm bare repositories keyed by bundle inode/size/mtime under a per-cache reader-writer lock, combines diff stat into a single `git diff --raw --numstat` pass, skips redundant network fetches when a base commit is already an ancestor of the cached remote ref, batches `fileHashes` via `git cat-file --batch`, shares an empty `HOME` for local git commands, and parses the SSH signing key once per turn.
+- **Faster VM startup, provisioning, post-turn and plugin handoffs.** The runner issues and starts checking gateway client tokens (200 ms poll) before VM creation, parallelizes VM file writes, bundle uploads and `chmod 600`, coalesces `git config` calls, runs post-turn git finalization and conversation export in parallel while reusing `getState()`, caches parsed MCP server configs per thread, and parallelizes cluster/team capacity reads. In the plugin, `launchBatch` runs title generation, conversation packing, git snapshotting, setup staging and MCP planning concurrently, `snapshot.ts` reduces git spawns with single-pass `--numstat`, batched `check-ignore` and `config --get-regexp`, `Cloud` reuses clients so `whoami` caching works across commands, `Watcher` resumes re-watched streams from their last seen `seq`, multi-address paired connections fail over in 5 s per unreachable address, and the `/cloud` hub opens threads on `Enter`.
+- **Dashboard performance and responsive UX.** The dashboard loads up to 1,000 threads instead of truncating at 50, caches queries in memory for instant tab switches, scopes live SSE refetches per thread and event kind, patches thread activity live from SSE without HTTP refetches, pauses polling in hidden tabs, preserves chart widths across tab switches, caches chart pointer rects, fixes an O(N²) markdown link-title scan, and adapts the Threads table cleanly for narrow and Tern-docked panes.
 
 ### Fixed
 
 - **Handing off a SHA-256 repository.** A thread of a repository made with `git init --object-format=sha256` failed with `could not prepare the VM` before its first turn. The VM, cached environments, diffs, signing and pushes now follow the repository's own object format.
 - **`/cloud unwatch` and session shutdown cancel in-flight watches and restores.** Running `/cloud unwatch` while a `/cloud watch` lookup or detail fetch is in flight, or shutting down omp while a session restore is listing threads, no longer opens a late event stream or registers cloud agents after teardown.
+- **Card buttons on older threads and deleting watched threads.** Clicking Reply, Show, Pull, Stop, Resume or Answer on a transcript card for a thread outside the newest 50 no longer falsely reports `no longer exists`, and deleting a watched thread via `/cloud delete` or the hub stops its watcher cleanly without a spurious warning.
+- **ACP session listing and outage feedback.** `omp-cloud acp` now scans multiple pages when filtering `session/list` by `cwd` and emits a thought update if the service becomes unreachable mid-turn.
+- **Dashboard minor UI fixes.** Fixed `Cmd+Enter` in the composer on macOS, auto-reconnect on disconnected thread event streams, literal backticks in Spend's `omp stats` description, resetting the "Copied" button on pairing offers, and replacing `window.alert` on sign-out errors with toast feedback.
 
 ## 0.10.0 (2026-12-12)
 

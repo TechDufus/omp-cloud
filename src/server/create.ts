@@ -218,7 +218,7 @@ export async function createThreadFromUpload(
 			// The base is synthesized here: an empty repository with one empty commit, stored as the full-history source.
 			const base = await options.git.scratchSource();
 			try {
-				await store.putBlob(id, "source.bundle", new Uint8Array(await Bun.file(base.path).arrayBuffer()), limits.source);
+				await store.putBlob(id, "source.bundle", Bun.file(base.path).stream(), limits.source);
 			} finally {
 				await base.release();
 			}

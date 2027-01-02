@@ -67,7 +67,7 @@ interface SpendView {
 
 export function SpendPage({ active }: PageProps) {
 	const [days, setDays] = useState<RangeDays>("30");
-	const query = useQuery(["usage", days], () => getUsage(new Date(Date.now() - Number(days) * DAY_MS).toISOString()), {
+	const query = useQuery(["usage", days], signal => getUsage(new Date(Date.now() - Number(days) * DAY_MS).toISOString(), signal), {
 		enabled: active,
 	});
 	const view = useMemo(() => (query.data ? buildView(query.data) : undefined), [query.data]);
@@ -79,7 +79,11 @@ export function SpendPage({ active }: PageProps) {
 		<div className="page">
 			<PageHeader
 				title="Spend"
-				description="Cloud turns recorded by this service. Spend merged with your local usage is `omp stats`."
+				description={
+					<>
+						Cloud turns recorded by this service. Spend merged with your local usage is <code>omp stats</code>.
+					</>
+				}
 				actions={
 					<Segmented size="sm" options={RANGE_OPTIONS} value={days} onChange={setDays} aria-label="Range" />
 				}

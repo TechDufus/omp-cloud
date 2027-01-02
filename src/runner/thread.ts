@@ -276,6 +276,7 @@ interface RunningTurn {
 	capHit: SpendBreach | null;
 	/** The push step while the turn's result is being pushed (it may wait for the owner's answer). */
 	push: PushStep | null;
+	polling: boolean;
 	finished: boolean;
 	finish: (end: TurnEnd) => void;
 	ended: Promise<TurnEnd>;
@@ -520,10 +521,18 @@ export class ThreadRunner {
 		}
 	}
 
+	#events(items: readonly { kind: string; text: string; turn: number | null }[]): void {
+		try {
+			this.env.store.appendEvents(this.id, items);
+		} catch (error) {
+			if (!isMissingThread(error)) console.error(`omp-cloud: appending events to thread ${this.id} failed: ${describe(error)}`);
+		}
+	}
+
 	/** The turn as the store has it; null when the thread is gone. */
 	#turnNow(turnId: number): Turn | null {
 		try {
-			return this.env.store.turns(this.id).find(t => t.id === turnId) ?? null;
+			return this.env.store.turn(this.id, turnId);
 		} catch (error) {
 			if (isMissingThread(error)) return null;
 			throw error;
@@ -608,7 +617,7 @@ export class ThreadRunner {
 			Math.min(600, config.runner.sandboxTimeoutSeconds / 3) * 1000,
 		);
 		try {
-			await this.#sandbox?.setTimeout(ttlMs).catch(() => {});
+			// TTL was already refreshed by #prepare (vmon.create / vmon.connect / setTimeout); avoid a duplicate API RPC.
 			rt.poll = setInterval(() => void this.#poll(rt), POLL_MS);
 			rt.watch = setInterval(() => void this.#watch(rt), WATCH_MS);
 			const end = await this.#drive(rt, redelivered, prepared);
@@ -635,11 +644,15 @@ export class ThreadRunner {
 				// The session's last assistant text belongs to an earlier turn when this one never reached the model.
 				if (reply === "" && rt.eventsLost && !local) reply = await this.#lastReply();
 			}
-			if (end.kind === "result") await this.#refreshContext(rt);
+			const reportedSessionFile = end.kind === "result" ? await this.#refreshContext(rt) : undefined;
 			let pushed: PushRecord = NOT_PUSHED;
 			if (end.kind !== "stopped") {
-				git = await this.#finalizeGit(thread, turn, local ? "" : reply);
-				await this.#exportConversation(turn);
+				// Finalize git (/home/user/work) and export conversation (~/.omp/agent/sessions) in parallel, reusing getState().
+				const [finalizedGit] = await Promise.all([
+					this.#finalizeGit(thread, turn, local ? "" : reply),
+					this.#exportConversation(turn, reportedSessionFile),
+				]);
+				git = finalizedGit;
 				// A command that never reached the model made no result of its own: the next model turn pushes whatever it changed.
 				if (!local) {
 					const record = await this.#push(rt, thread, turn, outcome, git.head, reply);
@@ -717,6 +730,7 @@ export class ThreadRunner {
 			toolStarts: new Map(),
 			capHit: null,
 			push: null,
+			polling: false,
 			finished: false,
 			finish: end => {
 				if (rt.finished) return;
@@ -852,12 +866,15 @@ export class ThreadRunner {
 
 	/** A lost-frame fallback: omp says it is settled although no settle frame arrived. */
 	async #poll(rt: RunningTurn): Promise<void> {
-		if (rt.finished || this.#live === null || this.#live.exited) return;
+		if (rt.finished || rt.polling || this.#live === null || this.#live.exited) return;
+		rt.polling = true;
 		try {
 			this.#noteState(rt, await this.#rpc(live => live.client.getState()));
 		} catch (error) {
 			// An omp that died is reported by its exit; one that stays unreachable after a reconnect is as good as dead.
 			if (!(error instanceof RpcCommandError) && !this.#disposed) this.#unreachable(rt, error);
+		} finally {
+			rt.polling = false;
 		}
 		this.#evaluate(rt);
 	}
@@ -918,13 +935,16 @@ export class ThreadRunner {
 		this.env.store.setThreadContext(this.id, { ...rt.context, at: new Date().toISOString() });
 	}
 
-	/** Reads the context use at the end of the turn; omp being unreachable only loses the reading. */
-	async #refreshContext(rt: RunningTurn): Promise<void> {
-		if (this.#live === null) return;
+	/** Reads the context use at the end of the turn and returns the reported sessionFile so export reuses it; omp being unreachable only loses the reading. */
+	async #refreshContext(rt: RunningTurn): Promise<string | null | undefined> {
+		if (this.#live === null) return undefined;
 		try {
-			this.#noteContext(rt, await this.#rpc(live => live.client.getState()));
+			const state = await this.#rpc(live => live.client.getState());
+			this.#noteContext(rt, state);
+			return state.sessionFile ?? null;
 		} catch {
 			// the last reading of a poll stands
+			return undefined;
 		}
 	}
 
@@ -1071,7 +1091,7 @@ export class ThreadRunner {
 		const sandbox = this.#sandbox;
 		if (sandbox === null) return none;
 		try {
-			const uploadedHead = this.env.store.threadStats(this.id).resultTurn?.head ?? "";
+			const uploadedHead = this.env.store.resultHead(this.id) ?? "";
 			const git = await this.#saveResult(sandbox, thread, titleFromReply(reply) || `omp-cloud: turn ${turn.id}`, uploadedHead, turn.id);
 			return { head: git.head, filesChanged: git.filesChanged, insertions: git.insertions, deletions: git.deletions };
 		} catch (error) {
@@ -1153,12 +1173,12 @@ export class ThreadRunner {
 	 * Packs the VM's session (the conversation it continued plus this thread's turns) under the thread's export id and stores
 	 * it as `session-export.tar`, replacing the previous export. Failures become a notice, never a failed turn.
 	 */
-	async #exportConversation(turn: Turn): Promise<void> {
+	async #exportConversation(turn: Turn, knownSessionFile?: string | null): Promise<void> {
 		const sandbox = this.#sandbox;
 		if (sandbox === null) return;
 		try {
-			// omp may persist its session only after the first turn, so ask it before trusting the record.
-			const reported = (await this.#rpc(live => live.client.getState())).sessionFile;
+			// Reuse the sessionFile already read by #refreshContext when available; otherwise ask omp before trusting the record.
+			const reported = knownSessionFile !== undefined ? knownSessionFile : (await this.#rpc(live => live.client.getState())).sessionFile;
 			await this.#packConversation(sandbox, reported);
 		} catch (error) {
 			if (!isMissingThread(error)) this.#event("notice", `the conversation could not be exported: ${describe(error)}`, turn.id);
@@ -1358,69 +1378,94 @@ export class ThreadRunner {
 	async #createVm(thread: Thread, turnId: number): Promise<VmRecord> {
 		const { store, vmon, gateway, models, config, serviceId } = this.env;
 		const version = thread.ompVersion || this.env.ompVersion;
-		const template = await vmon.ensureTemplate(version, recipeOf(this.env.settings), () => this.#event("vm", `building the omp ${version} VM template`, turnId));
 		const policy = effectivePolicy(this.env.settings, thread.policy);
 		const network = egressNetwork(config.gateway.url, policy.egress);
 		const metadata = { app: "omp-cloud", service: serviceId, thread: this.id, owner: thread.owner };
 		const timeoutMs = config.runner.sandboxTimeoutSeconds * 1000;
-		const { env: serviceEnv, failures } = await this.env.secrets.resolveForThread(thread);
-		for (const failure of failures) this.#event("notice", failure, turnId);
-		const environment =
-			thread.setup === null
-				? null
-				: await prepareEnvironment(
-						{ store, vmon, git: this.env.git, serviceId, sandboxTimeoutMs: timeoutMs },
-						{
-							thread,
-							setup: thread.setup,
-							template,
-							network,
-							secrets: serviceEnv,
-							mayBuild: thread.archivedAt === null && store.threadStats(thread.id).resultTurn === null,
-							emit: text => this.#event("vm", text, turnId),
-							warn: text => this.#event("notice", text, turnId),
-						},
-					);
-		let sandbox: Sandbox;
-		try {
-			sandbox = await vmon.create(environment?.snapshotId ?? template, metadata, timeoutMs, network);
-		} catch (error) {
-			if (environment === null) throw error;
-			// The snapshot is gone from vmon (deleted outside the service, or vmon was reset): forget it and start from the template.
-			store.deleteEnvironment(environment.key);
-			this.#event("notice", `the cached environment ${environment.name} could not start (${describe(error)}); using the template`, turnId);
-			sandbox = await vmon.create(template, metadata, timeoutMs, network);
-		}
-		this.#sandbox = sandbox;
-		const record = store.putVm({ threadId: this.id, sandboxId: sandbox.sandboxId, state: "running", pid: null, sessionFile: null });
-		this.#event("vm", `sandbox ${sandbox.sandboxId} created`, turnId);
-		if (thread.archivedAt !== null) this.#event("vm", "restoring from the archive", turnId);
-		const token = await gateway.issue(clientName(serviceId, this.id));
 		const served = models.providers();
-		const provisioned = await provisionVm(sandbox, {
-			thread,
-			store,
-			git: this.env.git,
-			gatewayUrl: config.gateway.url,
-			token,
-			models: config.models,
-			served,
-			questionTimeoutSeconds: config.runner.questionTimeoutSeconds,
-			policy,
-			serviceEnv,
-			mcpListen: this.env.mcpListen ?? null,
-		});
-		if (provisioned.envNames.length > 0) this.#event("vm", `secret env: ${provisioned.envNames.join(", ")}`, turnId);
-		for (const name of provisioned.mcpSkipped) this.#event("notice", `MCP server ${name} was not delivered: the service has no MCP proxy`, turnId);
-		if (policy.readOnly && thread.mcpServers.length > 0) {
-			this.#event("vm", `MCP servers not delivered: the thread is read-only (${thread.mcpServers.join(", ")})`, turnId);
+		const gatewayClient = clientName(serviceId, this.id);
+		const waitAbort = new AbortController();
+		let tokenIssued = false;
+		// Issue the gateway client BEFORE VM creation/provisioning so the gateway's 10s reload cycle overlaps template check, VM boot and provisioning.
+		const [tokenRes, templateRes, secretsRes] = await Promise.allSettled([
+			gateway.issue(gatewayClient),
+			vmon.ensureTemplate(version, recipeOf(this.env.settings), () => this.#event("vm", `building the omp ${version} VM template`, turnId)),
+			this.env.secrets.resolveForThread(thread),
+		]);
+		if (tokenRes.status === "fulfilled") tokenIssued = true;
+		try {
+			if (tokenRes.status === "rejected") throw tokenRes.reason;
+			if (templateRes.status === "rejected") throw templateRes.reason;
+			if (secretsRes.status === "rejected") throw secretsRes.reason;
+			const token = tokenRes.value;
+			const template = templateRes.value;
+			const { env: serviceEnv, failures } = secretsRes.value;
+			// Start polling for gateway acceptance immediately in the background while env/VM/provisioning run.
+			const gatewayReady: Promise<void> | null = served.length > 0 ? gateway.waitAccepted(token, 30_000, waitAbort.signal) : null;
+			gatewayReady?.catch(() => undefined);
+			for (const failure of failures) this.#event("notice", failure, turnId);
+			const environment =
+				thread.setup === null
+					? null
+					: await prepareEnvironment(
+							{ store, vmon, git: this.env.git, serviceId, sandboxTimeoutMs: timeoutMs },
+							{
+								thread,
+								setup: thread.setup,
+								template,
+								network,
+								secrets: serviceEnv,
+								mayBuild: thread.archivedAt === null && store.resultHead(thread.id) === null,
+								emit: text => this.#event("vm", text, turnId),
+								warn: text => this.#event("notice", text, turnId),
+							},
+						);
+			let sandbox: Sandbox;
+			try {
+				sandbox = await vmon.create(environment?.snapshotId ?? template, metadata, timeoutMs, network);
+			} catch (error) {
+				if (environment === null) throw error;
+				// The snapshot is gone from vmon (deleted outside the service, or vmon was reset): forget it and start from the template.
+				store.deleteEnvironment(environment.key);
+				this.#event("notice", `the cached environment ${environment.name} could not start (${describe(error)}); using the template`, turnId);
+				sandbox = await vmon.create(template, metadata, timeoutMs, network);
+			}
+			this.#sandbox = sandbox;
+			const record = store.putVm({ threadId: this.id, sandboxId: sandbox.sandboxId, state: "running", pid: null, sessionFile: null });
+			this.#event("vm", `sandbox ${sandbox.sandboxId} created`, turnId);
+			if (thread.archivedAt !== null) this.#event("vm", "restoring from the archive", turnId);
+			const provisioned = await provisionVm(sandbox, {
+				thread,
+				store,
+				git: this.env.git,
+				gatewayUrl: config.gateway.url,
+				token,
+				models: config.models,
+				served,
+				questionTimeoutSeconds: config.runner.questionTimeoutSeconds,
+				policy,
+				serviceEnv,
+				mcpListen: this.env.mcpListen ?? null,
+			});
+			if (provisioned.envNames.length > 0) this.#event("vm", `secret env: ${provisioned.envNames.join(", ")}`, turnId);
+			for (const name of provisioned.mcpSkipped) this.#event("notice", `MCP server ${name} was not delivered: the service has no MCP proxy`, turnId);
+			if (policy.readOnly && thread.mcpServers.length > 0) {
+				this.#event("vm", `MCP servers not delivered: the thread is read-only (${thread.mcpServers.join(", ")})`, turnId);
+			}
+			if (provisioned.mcpNames.length > 0) this.#event("vm", `MCP servers: ${provisioned.mcpNames.join(", ")}`, turnId);
+			if (gatewayReady !== null) await gatewayReady;
+			if (this.#disposed) throw new Error("runner disposed while creating VM");
+			// A conversation unpacked into the VM is the session omp resumes, also when omp has to restart before it reports its own.
+			const resume = provisioned.extraArgs.indexOf("--resume");
+			const sessionFile = resume < 0 ? null : (provisioned.extraArgs[resume + 1] ?? null);
+			return sessionFile === null ? record : store.putVm({ ...record, sessionFile });
+		} catch (error) {
+			waitAbort.abort();
+			if (tokenIssued) await gateway.revoke(gatewayClient).catch(() => undefined);
+			throw error;
+		} finally {
+			waitAbort.abort();
 		}
-		if (provisioned.mcpNames.length > 0) this.#event("vm", `MCP servers: ${provisioned.mcpNames.join(", ")}`, turnId);
-		if (served.length > 0) await gateway.waitAccepted(token, 30_000);
-		// A conversation unpacked into the VM is the session omp resumes, also when omp has to restart before it reports its own.
-		const resume = provisioned.extraArgs.indexOf("--resume");
-		const sessionFile = resume < 0 ? null : (provisioned.extraArgs[resume + 1] ?? null);
-		return sessionFile === null ? record : store.putVm({ ...record, sessionFile });
 	}
 
 	/** Resumes a paused sandbox (or extends a running one). Throws `VmLostError` when vmon no longer has it. */
@@ -1458,8 +1503,8 @@ export class ThreadRunner {
 		// A new omp process knows none of the approvals an earlier one was waiting on.
 		this.#pending.clear();
 		this.#children.cancel("omp was restarted, which ended its jobs");
-		// A VM provisioned before the IRC extension existed has no file for `-e` to load.
-		if (!(await sandbox.files.exists(VM_IRC_EXTENSION))) await shipIrcExtension(sandbox, thread);
+		// A VM provisioned before the IRC extension existed has no file for `-e` to load; skip the RPC on a brand-new VM we just provisioned.
+		if (record.pid !== null && !(await sandbox.files.exists(VM_IRC_EXTENSION))) await shipIrcExtension(sandbox, thread);
 		const extraArgs = ompLaunchArgs(thread, config.models, record.sessionFile);
 		const started: { proc?: OmpProcess } = {};
 		const client = new RpcClient({
@@ -1616,8 +1661,9 @@ export class ThreadRunner {
 			}
 			this.env.store.publishText(this.id, rt.turn.id, rt.textMessage, delta);
 		}
+		const batchEvents: { kind: string; text: string; turn: number | null }[] = [];
 		const progress = progressOf(event);
-		if (progress !== null) this.#event(progress.kind, progress.text, rt.turn.id);
+		if (progress !== null) batchEvents.push({ kind: progress.kind, text: progress.text, turn: rt.turn.id });
 		if (isRecord(event) && event.type === "message_end") {
 			const end = assistantEnd(event.message);
 			if (end !== null) {
@@ -1651,7 +1697,8 @@ export class ThreadRunner {
 			toolEndEventOf(event, started?.ms ?? null, Date.now(), started?.args),
 		];
 		if (isRecord(event) && event.type === "tool_execution_end" && typeof event.toolCallId === "string") rt.toolStarts.delete(event.toolCallId);
-		for (const item of structured) if (item !== null) this.#event(item.kind, item.text, rt.turn.id);
+		for (const item of structured) if (item !== null) batchEvents.push({ kind: item.kind, text: item.text, turn: rt.turn.id });
+		if (batchEvents.length > 0) this.#events(batchEvents);
 		this.#children.toolEnded(rt.turn.id, event, started?.args);
 	}
 
@@ -1747,7 +1794,7 @@ export class ThreadRunner {
 			const thread = store.getThread(this.id);
 			if (thread === null) return "skipped";
 			if (sandbox === null) throw new Error("the sandbox is gone");
-			const uploadedHead = thread.restoreHead !== "" ? thread.restoreHead : (store.threadStats(this.id).resultTurn?.head ?? "");
+			const uploadedHead = thread.restoreHead !== "" ? thread.restoreHead : (store.resultHead(this.id) ?? "");
 			const saved = await this.#saveResult(sandbox, thread, ARCHIVE_COMMIT_MESSAGE, uploadedHead, null);
 			await this.#packConversation(sandbox, null);
 			// A message that arrived while the snapshot ran keeps the VM; the snapshot only made its bundle newer.

@@ -13,7 +13,7 @@ interface ClientEntry {
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const ENTRY_FIELDS: Record<string, true> = { tokenSha256: true, models: true, accounts: true };
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
-const POLL_INTERVAL_MS = 1000;
+const POLL_INTERVAL_MS = 200;
 const REQUEST_TIMEOUT_MS = 5000;
 
 /** Writers of one file queue behind each other, also across instances. */
@@ -94,26 +94,29 @@ export class GatewayClients {
 		return [...(await this.read()).keys()];
 	}
 
-	/** Resolves once `GET <url>/v1/models` with the token answers 200; throws after timeoutMs. */
-	async waitAccepted(token: string, timeoutMs: number): Promise<void> {
+	/** Resolves once `GET <url>/v1/models` with the token answers 200; throws after timeoutMs or when signal aborts. */
+	async waitAccepted(token: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
 		const deadline = Date.now() + timeoutMs;
 		let last = "no response";
 		for (;;) {
+			if (signal?.aborted) throw new Error("aborted waiting for gateway client acceptance");
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) break;
 			try {
+				const timeout = AbortSignal.timeout(Math.min(remaining, REQUEST_TIMEOUT_MS));
 				const response = await fetch(`${this.url}/v1/models`, {
 					headers: { Authorization: `Bearer ${token}` },
-					signal: AbortSignal.timeout(Math.min(remaining, REQUEST_TIMEOUT_MS)),
+					signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 				});
 				await response.body?.cancel();
 				if (response.status === 200) return;
 				last = `status ${response.status}`;
 			} catch (error) {
+				if (signal?.aborted) throw new Error("aborted waiting for gateway client acceptance");
 				last = `request failed: ${error instanceof Error ? error.message : String(error)}`;
 			}
 			const wait = Math.min(POLL_INTERVAL_MS, deadline - Date.now());
-			if (wait > 0) await Bun.sleep(wait);
+			if (wait > 0) await sleepAbortable(wait, signal);
 		}
 		throw new Error(`the gateway at ${this.url} did not accept the client token within ${timeoutMs} ms (last: ${last})`);
 	}
@@ -165,4 +168,20 @@ export class GatewayClients {
 			throw error;
 		}
 	}
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal === undefined) return Bun.sleep(ms);
+	if (signal.aborted) return Promise.resolve();
+	return new Promise<void>(resolve => {
+		const onAbort = (): void => {
+			clearTimeout(timer);
+			resolve();
+		};
+		const timer = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
 }

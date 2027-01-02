@@ -162,8 +162,8 @@ export async function readCapacity(config: Config, user: string): Promise<Capaci
 	if (adminTokenFile === undefined) return unavailable(NO_TOKEN_PROBLEM, "omp-cloud setup");
 	try {
 		const admin = await VmonAdmin.open({ url, tokenFile: adminTokenFile });
-		const cluster = await admin.cluster();
-		return capacityReport({ cluster, team: team === undefined ? null : await admin.team(team), clusterAddress, user });
+		const [cluster, teamInfo] = await Promise.all([admin.cluster(), team === undefined ? Promise.resolve(null) : admin.team(team)]);
+		return capacityReport({ cluster, team: teamInfo, clusterAddress, user });
 	} catch (error) {
 		const { problem, fix } = adminProblem(error);
 		return unavailable(problem, fix);

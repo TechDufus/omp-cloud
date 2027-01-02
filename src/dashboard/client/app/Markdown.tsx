@@ -2,8 +2,39 @@
  * Markdown from the feed (release notes) and from threads (prompts and replies) as React elements: no HTML is ever injected,
  * raw HTML in the source is shown as text, and an image never loads: it renders as a link to its URL. See `markdown-parser.ts` for the subset.
  */
-import { type ReactNode, useMemo } from "react";
+import { Check, Copy } from "lucide-react";
+import { memo, type ReactNode, useMemo, useState } from "react";
 import { type Block, type Inline, type ListItem, parseMarkdown } from "./markdown-parser";
+import { emitToast } from "./toast";
+
+function CodeBlock({ text }: { text: string }) {
+	const [copied, setCopied] = useState(false);
+	const copy = () => {
+		const clipboard = (globalThis as { navigator?: { clipboard?: { writeText(value: string): Promise<void> } } }).navigator?.clipboard;
+		if (!clipboard?.writeText) {
+			emitToast("Clipboard unavailable", "bad");
+			return;
+		}
+		void clipboard.writeText(text).then(
+			() => {
+				setCopied(true);
+				emitToast("Copied code block", "ok");
+				setTimeout(() => setCopied(false), 1600);
+			},
+			() => emitToast("Clipboard copy failed", "bad"),
+		);
+	};
+	return (
+		<div className="md-code-wrap">
+			<button type="button" className="md-code-copy" onClick={copy} aria-label="Copy code" title="Copy code">
+				{copied ? <Check size={12} /> : <Copy size={12} />}
+			</button>
+			<pre className="code-block">
+				<code>{text}</code>
+			</pre>
+		</div>
+	);
+}
 
 /** `inLink` flattens links and images inside a link to their text: anchors never nest. */
 function inline(nodes: readonly Inline[], inLink = false): ReactNode[] {
@@ -74,11 +105,7 @@ function blocks(nodes: readonly Block[]): ReactNode[] {
 				);
 			}
 			case "code":
-				return (
-					<pre key={index} className="code-block">
-						<code>{block.text}</code>
-					</pre>
-				);
+				return <CodeBlock key={index} text={block.text} />;
 			case "quote":
 				return <blockquote key={index}>{blocks(block.children)}</blockquote>;
 			case "rule":
@@ -114,7 +141,7 @@ function blocks(nodes: readonly Block[]): ReactNode[] {
 	});
 }
 
-export function Markdown({ source, className }: { source: string; className?: string }) {
-	const parsed = useMemo(() => parseMarkdown(source), [source]);
-	return <div className={className ? `md ${className}` : "md"}>{blocks(parsed)}</div>;
-}
+export const Markdown = memo(function Markdown({ source, className }: { source: string; className?: string }) {
+	const rendered = useMemo(() => blocks(parseMarkdown(source)), [source]);
+	return <div className={className ? `md ${className}` : "md"}>{rendered}</div>;
+});

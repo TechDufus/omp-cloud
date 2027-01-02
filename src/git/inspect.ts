@@ -129,21 +129,35 @@ export class Inspection {
 	async stat(from: string, to: string, path: string): Promise<DiffStat> {
 		this.#requireCommits(from, to);
 		const scope = path === "" ? [] : ["--", path];
-		const base = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "-z"];
-		const statuses = (await this.#ok([...base, "--name-status", from, to, ...scope])).split("\0");
-		const counts = (await this.#ok([...base, "--numstat", from, to, ...scope])).split("\0");
+		// Single git diff pass combining --raw (status + rename) and --numstat (line counts).
+		const parts = (
+			await this.#ok(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "-z", "--raw", "--numstat", from, to, ...scope])
+		).split("\0");
 
+		const statuses: { path: string; status: DiffFile["status"] }[] = [];
 		const lines = new Map<string, { insertions: number; deletions: number }>();
 		let insertions = 0;
 		let deletions = 0;
-		for (let i = 0; i < counts.length; ) {
-			const match = NUMSTAT_RECORD.exec(counts[i++] ?? "");
+		let i = 0;
+		while (i < parts.length) {
+			const record = parts[i++] ?? "";
+			if (record === "") continue;
+			if (record.startsWith(":")) {
+				const code = record.slice(record.lastIndexOf(" ") + 1);
+				const letter = code[0];
+				if (letter === "R" || letter === "C") i++;
+				const name = parts[i++] ?? "";
+				const status = letter === "A" || letter === "C" ? "A" : letter === "D" ? "D" : letter === "R" ? "R" : "M";
+				statuses.push({ path: name, status });
+				continue;
+			}
+			const match = NUMSTAT_RECORD.exec(record);
 			if (match === null) continue;
 			let name = match[3] ?? "";
 			// A rename carries an empty path here, then the old and the new path as records of their own.
 			if (name === "") {
 				i++;
-				name = counts[i++] ?? "";
+				name = parts[i++] ?? "";
 			}
 			const added = match[1] === "-" ? 0 : Number(match[1]);
 			const removed = match[2] === "-" ? 0 : Number(match[2]);
@@ -152,21 +166,13 @@ export class Inspection {
 			deletions += removed;
 		}
 
-		const files: DiffFile[] = [];
-		let truncated = false;
-		for (let i = 0; i < statuses.length; ) {
-			const code = statuses[i++] ?? "";
-			if (code === "") continue;
-			const letter = code[0];
-			if (letter === "R" || letter === "C") i++;
-			const name = statuses[i++] ?? "";
-			if (files.length >= MAX_STAT_FILES) {
-				truncated = true;
-				continue;
-			}
-			const status = letter === "A" || letter === "C" ? "A" : letter === "D" ? "D" : letter === "R" ? "R" : "M";
-			files.push({ path: name, status, insertions: lines.get(name)?.insertions ?? 0, deletions: lines.get(name)?.deletions ?? 0 });
-		}
+		const truncated = statuses.length > MAX_STAT_FILES;
+		const files: DiffFile[] = statuses.slice(0, MAX_STAT_FILES).map(({ path: name, status }) => ({
+			path: name,
+			status,
+			insertions: lines.get(name)?.insertions ?? 0,
+			deletions: lines.get(name)?.deletions ?? 0,
+		}));
 		return { files, insertions, deletions, truncated };
 	}
 
@@ -216,11 +222,13 @@ export class Inspection {
 		const decoder = new TextDecoder();
 		const outcome = await this.#stream(args, (chunk) => {
 			rest += decoder.decode(chunk, { stream: true });
-			for (let end = rest.indexOf("\0"); end >= 0; end = rest.indexOf("\0")) {
-				const record = rest.slice(0, end);
-				rest = rest.slice(end + 1);
+			let start = 0;
+			for (let end = rest.indexOf("\0", start); end >= 0; end = rest.indexOf("\0", start)) {
+				const record = rest.slice(start, end);
+				start = end + 1;
 				if (!take(record)) return false;
 			}
+			if (start > 0) rest = rest.slice(start);
 			return true;
 		});
 		if (!outcome.stopped && outcome.code !== 0) throw new Error(`git ls-tree failed: ${outcome.stderr.trim().split("\n").at(-1) ?? ""}`);

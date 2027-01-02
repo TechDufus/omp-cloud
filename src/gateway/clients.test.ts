@@ -122,7 +122,7 @@ describe("waitAccepted", () => {
 			const started = Date.now();
 			await gateway.waitAccepted("secret-token", 10_000);
 			expect(seen).toEqual(["Bearer secret-token", "Bearer secret-token"]);
-			expect(Date.now() - started).toBeGreaterThanOrEqual(900);
+			expect(Date.now() - started).toBeGreaterThanOrEqual(150);
 		} finally {
 			await server.stop(true);
 		}

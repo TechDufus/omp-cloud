@@ -103,6 +103,8 @@ interface Scan {
 	codeFailed: Map<number, number>;
 	/** Emphasis marker, length and nesting depth → smallest start from which no closer follows. */
 	closeFailed: Map<string, number>;
+	/** Quote char → earliest index from which no closing quote exists (prevents O(N²) link title scans). */
+	quoteFailed: Map<string, number>;
 	/** `[` index → index of its matching `]`, built on first use. */
 	brackets: Map<number, number> | null;
 }
@@ -111,7 +113,7 @@ interface Scan {
 const MAX_INLINE_DEPTH = 16;
 
 function newScan(text: string): Scan {
-	return { text, codeFailed: new Map(), closeFailed: new Map(), brackets: null };
+	return { text, codeFailed: new Map(), closeFailed: new Map(), quoteFailed: new Map(), brackets: null };
 }
 
 /** Index of the next backtick run of exactly `size` at or after `from`, or -1. */
@@ -162,7 +164,8 @@ function labelEnd(scan: Scan, open: number): number {
 }
 
 /** Parses `(destination "title")` at `open` (the `(`): the destination, and the index after the `)`; null when malformed. */
-function linkTail(text: string, open: number): { dest: string; end: number } | null {
+function linkTail(scan: Scan, open: number): { dest: string; end: number } | null {
+	const { text } = scan;
 	let at = open + 1;
 	while (text[at] === " " || text[at] === "\t") at++;
 	let dest: string;
@@ -195,9 +198,14 @@ function linkTail(text: string, open: number): { dest: string; end: number } | n
 	while (text[at] === " " || text[at] === "\t") at++;
 	const quote = text[at];
 	if (at > gap && (quote === '"' || quote === "'")) {
+		const failed = scan.quoteFailed.get(quote);
+		if (failed !== undefined && at + 1 >= failed) return null;
 		let close = at + 1;
 		while (close < text.length && text[close] !== quote) close += text[close] === "\\" ? 2 : 1;
-		if (close >= text.length) return null;
+		if (close >= text.length) {
+			scan.quoteFailed.set(quote, at + 1);
+			return null;
+		}
 		at = close + 1;
 		while (text[at] === " " || text[at] === "\t") at++;
 	}
@@ -211,7 +219,7 @@ function linkAt(scan: Scan, at: number, out: Inline[], inLink: boolean, depth: n
 	const close = labelEnd(scan, at);
 	if (close < 0 || text[close + 1] !== "(") return -1;
 	const label = text.slice(at + 1, close);
-	const tail = label === "" ? null : linkTail(text, close + 1);
+	const tail = label === "" ? null : linkTail(scan, close + 1);
 	if (tail === null) return -1;
 	// A link inside a link label keeps only its label: anchors never nest.
 	const children = parseInlineIn(label, true, depth + 1);
@@ -227,7 +235,7 @@ function imageAt(scan: Scan, at: number, out: Inline[]): number {
 	const { text } = scan;
 	const close = labelEnd(scan, at + 1);
 	if (close < 0 || text[close + 1] !== "(") return -1;
-	const tail = linkTail(text, close + 1);
+	const tail = linkTail(scan, close + 1);
 	if (tail === null) return -1;
 	const alt = text.slice(at + 2, close).replace(ESCAPED, "$1");
 	const href = safeHref(tail.dest);
