@@ -395,8 +395,8 @@ export class ApiError extends Error {
 export const GLOBAL_EVENTS_PATH = "/api/v1/events";
 export const SETTINGS_EXPORT_PATH = "/api/v1/settings/export";
 
-export function threadEventsPath(id: string, after: number): string {
-	return `/api/v1/threads/${encodeURIComponent(id)}/events?after=${after}`;
+export function threadEventsPath(id: string, after: number, text = false): string {
+	return `/api/v1/threads/${encodeURIComponent(id)}/events?after=${after}${text ? "&text=1" : ""}`;
 }
 
 export function threadDownloadPath(id: string, what: "result" | "conversation"): string {
@@ -413,6 +413,7 @@ export function onUnauthorized(listener: () => void): void {
 interface Init {
 	json?: unknown;
 	text?: string;
+	signal?: AbortSignal;
 	/** A 401 from this call is an answer, not a lost session (the sign-in calls). */
 	anonymous?: boolean;
 }
@@ -428,7 +429,7 @@ async function send(method: string, path: string, init: Init = {}): Promise<Resp
 		headers["Content-Type"] = "application/yaml";
 		body = init.text;
 	}
-	const response = await fetch(path, { method, headers, body, credentials: "same-origin", cache: "no-store" });
+	const response = await fetch(path, { method, headers, body, signal: init.signal, credentials: "same-origin", cache: "no-store" });
 	if (response.ok) return response;
 	if (response.status === 401 && init.anonymous !== true) unauthorizedListener?.();
 	throw new ApiError(response.status, await errorMessage(response));
@@ -472,20 +473,85 @@ export async function signOut(): Promise<void> {
 
 // Threads
 
-export async function getWhoami(): Promise<Whoami> {
-	return call<Whoami>("GET", "/api/v1/whoami");
+export interface DiffFileStat {
+	path: string;
+	status: "A" | "M" | "D" | "R";
+	insertions: number;
+	deletions: number;
 }
 
-export async function listThreads(): Promise<ThreadSummaryView[]> {
-	return (await call<{ threads: ThreadSummaryView[] }>("GET", "/api/v1/threads")).threads;
+export interface DiffStatView {
+	base: string;
+	head: string;
+	files: DiffFileStat[];
+	insertions: number;
+	deletions: number;
+	truncated: boolean;
 }
 
-export async function getThread(id: string): Promise<ThreadDetailView> {
-	return call<ThreadDetailView>("GET", `/api/v1/threads/${encodeURIComponent(id)}`);
+export interface LiveTextFrame {
+	turn: number;
+	message: number;
+	offset: number;
+	text: string;
 }
 
-export async function sendMessage(id: string, text: string): Promise<void> {
-	await send("POST", `/api/v1/threads/${encodeURIComponent(id)}/messages`, { json: { text } });
+export async function getWhoami(signal?: AbortSignal): Promise<Whoami> {
+	return call<Whoami>("GET", "/api/v1/whoami", { signal });
+}
+
+/** Loads up to 1,000 threads (paging 200 per request) so dashboards never silently truncate at 50 threads. */
+export async function listThreads(signal?: AbortSignal): Promise<ThreadSummaryView[]> {
+	const all: ThreadSummaryView[] = [];
+	let before: string | null = null;
+	for (let page = 0; page < 5; page++) {
+		const qs: string = before === null ? "?limit=200" : `?limit=200&before=${encodeURIComponent(before)}`;
+		const res: { threads: ThreadSummaryView[]; next: string | null; total: number } = await call("GET", `/api/v1/threads${qs}`, { signal });
+		all.push(...res.threads);
+		if (res.next === null || res.threads.length === 0) break;
+		before = res.next;
+	}
+	return all;
+}
+
+export async function getThread(id: string, signal?: AbortSignal): Promise<ThreadDetailView> {
+	return call<ThreadDetailView>("GET", `/api/v1/threads/${encodeURIComponent(id)}`, { signal });
+}
+
+export async function getThreadDiffStat(id: string, signal?: AbortSignal): Promise<DiffStatView> {
+	return call<DiffStatView>("GET", `/api/v1/threads/${encodeURIComponent(id)}/diff?stat=1`, { signal });
+}
+
+export async function getThreadDiff(id: string, path: string, signal?: AbortSignal): Promise<{ text: string; truncated: number | null }> {
+	const qs = path === "" ? "?maxBytes=262144" : `?maxBytes=262144&path=${encodeURIComponent(path)}`;
+	const res = await send("GET", `/api/v1/threads/${encodeURIComponent(id)}/diff${qs}`, { signal });
+	const rawTrunc = res.headers.get("X-Omp-Truncated");
+	return { text: await res.text(), truncated: rawTrunc !== null ? Number(rawTrunc) : null };
+}
+
+export async function getThreadTurnText(
+	id: string,
+	turn: number,
+	part: "text" | "reply",
+	signal?: AbortSignal,
+): Promise<string> {
+	const chunks: string[] = [];
+	let offset = 0;
+	for (let page = 0; page < 16; page++) {
+		const res = await call<{ text: string; next: number | null }>(
+			"GET",
+			`/api/v1/threads/${encodeURIComponent(id)}/turns/${turn}/reply?part=${part}&offset=${offset}&limit=32000`,
+			{ signal },
+		);
+		chunks.push(res.text);
+		if (res.next === null) break;
+		offset = res.next;
+	}
+	return chunks.join("");
+}
+
+export async function sendMessage(id: string, text: string, mode: "queue" | "interrupt" = "queue"): Promise<void> {
+	await send("POST", `/api/v1/threads/${encodeURIComponent(id)}/messages`, { json: mode === "queue" ? { text } : { text, mode } });
 }
 
 export async function stopThread(id: string): Promise<{ stoppedRunning: boolean; cancelled: number }> {
@@ -507,17 +573,17 @@ export async function answerQuestion(
 
 // Spend and VMs
 
-export async function getUsage(since: string): Promise<UsageReport> {
-	return call<UsageReport>("GET", `/api/v1/usage?since=${encodeURIComponent(since)}`);
+export async function getUsage(since: string, signal?: AbortSignal): Promise<UsageReport> {
+	return call<UsageReport>("GET", `/api/v1/usage?since=${encodeURIComponent(since)}`, { signal });
 }
 
-export async function getVms(): Promise<VmsReport> {
-	return call<VmsReport>("GET", "/api/v1/vms");
+export async function getVms(signal?: AbortSignal): Promise<VmsReport> {
+	return call<VmsReport>("GET", "/api/v1/vms", { signal });
 }
 
 /** The cluster's capacity; open to every caller. */
-export async function getCapacity(): Promise<Capacity> {
-	return call<Capacity>("GET", "/api/v1/capacity");
+export async function getCapacity(signal?: AbortSignal): Promise<Capacity> {
+	return call<Capacity>("GET", "/api/v1/capacity", { signal });
 }
 
 // Updates

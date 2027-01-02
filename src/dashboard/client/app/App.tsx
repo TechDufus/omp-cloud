@@ -9,6 +9,7 @@ import { SpendPage } from "../pages/SpendPage";
 import { ThreadsPage } from "../pages/ThreadsPage";
 import { VmsPage } from "../pages/VmsPage";
 import { Shell } from "./Shell";
+import { ToastProvider } from "./toast";
 import { runGithubReturn } from "./github-return";
 import { type PageId, useRoute } from "./route";
 import { UpdateProvider } from "./update-context";
@@ -49,14 +50,16 @@ export function App() {
 	};
 
 	return (
-		<UpdateProvider>
-			<Shell page={route.page}>
-				{[...mounted.current].map(target => (
-					<div key={target} hidden={target !== route.page}>
-						{render(target)}
-					</div>
-				))}
-			</Shell>
-		</UpdateProvider>
+		<ToastProvider>
+			<UpdateProvider>
+				<Shell page={route.page}>
+					{[...mounted.current].map(target => (
+						<div key={target} hidden={target !== route.page}>
+							{render(target)}
+						</div>
+					))}
+				</Shell>
+			</UpdateProvider>
+		</ToastProvider>
 	);
 }

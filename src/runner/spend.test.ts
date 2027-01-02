@@ -124,7 +124,10 @@ describe("checkSpend", () => {
 		getThread: () => {
 			throw new Error("store read");
 		},
-		spend: () => {
+		threadOwner: () => {
+			throw new Error("store read");
+		},
+		threadCost: () => {
 			throw new Error("store read");
 		},
 		daySpend: () => {

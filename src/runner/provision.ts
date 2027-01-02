@@ -173,17 +173,19 @@ export async function uploadComposedSource(sandbox: Sandbox, input: Pick<Provisi
  */
 export async function provisionVm(sandbox: Sandbox, input: ProvisionInput): Promise<Provisioned> {
 	const { thread, store, models } = input;
-	const source = thread.repo.baseCommit === "" ? await store.blob(thread.id, "source.bundle") : null;
-	if (thread.repo.baseCommit === "" && source === null) throw new Error("the thread has no source bundle");
-	const setup = await store.blob(thread.id, "setup.tar.gz");
-	const session = await store.blob(thread.id, "session.tar");
-	const exported = await store.blob(thread.id, "session-export.tar");
-	const resultHead = store.threadStats(thread.id).resultTurn?.head ?? "";
+	const resultHead = store.resultHead(thread.id) ?? "";
 	// An archive snapshot's head, when it is past the last turn's. Without either head the bundle holds nothing the thread restores to.
 	const restoreHead = thread.restoreHead;
-	// A bundle without a recorded head was stored by a turn that never completed: the thread restores at the handoff commit.
-	const result = resultHead === "" && restoreHead === "" ? null : await store.blob(thread.id, "result.bundle");
-	const secrets = await readThreadSecrets(store, thread);
+	const [source, setup, session, exported, result, secrets] = await Promise.all([
+		thread.repo.baseCommit === "" ? store.blob(thread.id, "source.bundle") : Promise.resolve(null),
+		store.blob(thread.id, "setup.tar.gz"),
+		store.blob(thread.id, "session.tar"),
+		store.blob(thread.id, "session-export.tar"),
+		// A bundle without a recorded head was stored by a turn that never completed: the thread restores at the handoff commit.
+		resultHead === "" && restoreHead === "" ? Promise.resolve(null) : store.blob(thread.id, "result.bundle"),
+		readThreadSecrets(store, thread),
+	]);
+	if (thread.repo.baseCommit === "" && source === null) throw new Error("the thread has no source bundle");
 	// The thread's own values win over the service's.
 	const env = { ...input.serviceEnv, ...secrets?.env };
 	const maskSecrets = Object.keys(env).length > 0 || (secrets?.files.length ?? 0) > 0;
@@ -197,8 +199,8 @@ export async function provisionVm(sandbox: Sandbox, input: ProvisionInput): Prom
 	const routable = [...input.served, ...Object.keys(models.direct)];
 	let resumeFile: string | null = null;
 
-	await exec(`mkdir -p ${q(VM_AGENT_DIR)} ${q(VM_CLOUD_DIR)}`);
-	const transfer = (await exec("mktemp -d")).trim();
+	const [, transferRaw] = await Promise.all([exec(`mkdir -p ${q(VM_AGENT_DIR)} ${q(VM_CLOUD_DIR)}`), exec("mktemp -d")]);
+	const transfer = transferRaw.trim();
 	try {
 		if (setup !== null) {
 			const tgz = `${transfer}/setup.tar.gz`;
@@ -206,17 +208,42 @@ export async function provisionVm(sandbox: Sandbox, input: ProvisionInput): Prom
 			await exec(`tar -xzf ${q(tgz)} -C ${q(VM_AGENT_DIR)} --no-same-owner && rm -f ${q(tgz)}`);
 		}
 
-		for (const overlay of thread.configOverlays) {
-			if (!(await sandbox.files.exists(`${VM_AGENT_DIR}/${overlay}`))) throw new Error(`the overlay ${overlay} is not in the shipped setup`);
-		}
-
-		// After the setup tarball, so these win over anything it shipped.
-		const modelsFile = `${VM_AGENT_DIR}/models.yml`;
-		await sandbox.files.write(
-			modelsFile,
-			modelsYaml({ gatewayUrl: input.gatewayUrl, token: input.token, gateway: input.served, direct: models.direct }),
+		// Read base config.yml and verify+read every shipped config overlay in one parallel batch.
+		const configFiles = [`${VM_AGENT_DIR}/config.yml`, ...thread.configOverlays.map(overlay => `${VM_AGENT_DIR}/${overlay}`)];
+		const configYamls = await Promise.all(
+			configFiles.map(async (file, idx) => {
+				const exists = await sandbox.files.exists(file);
+				if (!exists) {
+					if (idx > 0) throw new Error(`the overlay ${thread.configOverlays[idx - 1]} is not in the shipped setup`);
+					return null;
+				}
+				return sandbox.files.read(file);
+			}),
 		);
-		await exec(`chmod 600 ${q(modelsFile)}`);
+
+		// Prepare MCP config & small VM files; write all independent small files concurrently after setup extraction.
+		const modelsFile = `${VM_AGENT_DIR}/models.yml`;
+		const chmodPaths: string[] = [modelsFile];
+		const parallelWrites: Promise<unknown>[] = [
+			sandbox.files.write(
+				modelsFile,
+				modelsYaml({ gatewayUrl: input.gatewayUrl, token: input.token, gateway: input.served, direct: models.direct }),
+			),
+			shipIrcExtension(sandbox, thread),
+			sandbox.files.write(
+				OVERLAY_FILE,
+				overlayConfigYaml({
+					model,
+					thinking: thread.thinking,
+					configYamls,
+					routable,
+					policy: input.policy,
+					maskSecrets,
+					subagent: thread.origin === "tool",
+				}),
+			),
+		];
+
 		// The MCP servers the thread ships: http ones through the service's proxy under a per-provisioning token (the upstream headers stay on the service), stdio ones as they are.
 		if (thread.mcpServers.length > 0 && !input.policy.readOnly) {
 			const servers: Record<string, unknown> = {};
@@ -236,46 +263,53 @@ export async function provisionVm(sandbox: Sandbox, input: ProvisionInput): Prom
 			if (mcpToken !== "") store.setMcpToken(thread.id, sha256Hex(mcpToken));
 			if (mcpNames.length > 0) {
 				const mcpFile = `${VM_AGENT_DIR}/mcp.json`;
-				await sandbox.files.write(mcpFile, JSON.stringify({ mcpServers: servers }, null, 2));
-				await exec(`chmod 600 ${q(mcpFile)}`);
+				chmodPaths.push(mcpFile);
+				parallelWrites.push(sandbox.files.write(mcpFile, JSON.stringify({ mcpServers: servers }, null, 2)));
 			}
 		}
-		await shipIrcExtension(sandbox, thread);
 
-		const configFiles = [`${VM_AGENT_DIR}/config.yml`, ...thread.configOverlays.map(overlay => `${VM_AGENT_DIR}/${overlay}`)];
-		const configYamls: (string | null)[] = [];
-		for (const file of configFiles) configYamls.push((await sandbox.files.exists(file)) ? await sandbox.files.read(file) : null);
-		await sandbox.files.write(
-			OVERLAY_FILE,
-			overlayConfigYaml({
-				model,
-				thinking: thread.thinking,
-				configYamls,
-				routable,
-				policy: input.policy,
-				maskSecrets,
-				subagent: thread.origin === "tool",
-			}),
+		parallelWrites.push(
+			sandbox.files.write(
+				SYSTEM_PROMPT_FILE,
+				cloudSystemPrompt({
+					repoName: thread.repo.name,
+					branch,
+					localBranch: thread.repo.localBranch,
+					questionTimeoutSeconds: input.questionTimeoutSeconds,
+					secretFiles: thread.secretFiles,
+					mcpServers: mcpNames,
+					parentId: parentIdentity(thread).id,
+					origin: thread.origin,
+					secretEnv: Object.keys(env).sort(),
+					readOnly: input.policy.readOnly,
+				}),
+			),
 		);
-		await sandbox.files.write(
-			SYSTEM_PROMPT_FILE,
-			cloudSystemPrompt({
-				repoName: thread.repo.name,
-				branch,
-				localBranch: thread.repo.localBranch,
-				questionTimeoutSeconds: input.questionTimeoutSeconds,
-				secretFiles: thread.secretFiles,
-				mcpServers: mcpNames,
-				parentId: parentIdentity(thread).id,
-				origin: thread.origin,
-				secretEnv: Object.keys(env).sort(),
-				readOnly: input.policy.readOnly,
-			}),
-		);
+
+		if (Object.keys(env).length > 0) {
+			const lines = Object.entries(env).map(([name, value]) => `${name}=${q(value)}\n`);
+			chmodPaths.push(VM_ENV_FILE);
+			parallelWrites.push(sandbox.files.write(VM_ENV_FILE, lines.join("")));
+		}
+		if (maskSecrets) {
+			const masks = maskEntries(env, secrets?.files ?? []).map(entry => entry.value);
+			chmodPaths.push(MASK_FILE);
+			parallelWrites.push(sandbox.files.write(MASK_FILE, Bun.YAML.stringify(masks.map(content => ({ type: "plain", content, mode: "obfuscate" })), null, 2)));
+		}
 
 		const bundle = `${transfer}/source.bundle`;
-		if (source === null) await uploadComposedSource(sandbox, input, bundle);
-		else await uploadBlob(sandbox, source, bundle);
+		const resultBundle = result !== null ? `${transfer}/result.bundle` : null;
+		const conversation = exported ?? session;
+		const sessionTar = conversation !== null ? `${transfer}/session.tar` : null;
+
+		// Upload bundles & session archive concurrently with all small config files!
+		parallelWrites.push(source === null ? uploadComposedSource(sandbox, input, bundle) : uploadBlob(sandbox, source, bundle));
+		if (result !== null && resultBundle !== null) parallelWrites.push(uploadBlob(sandbox, result, resultBundle));
+		if (conversation !== null && sessionTar !== null) parallelWrites.push(uploadBlob(sandbox, conversation, sessionTar));
+
+		await Promise.all(parallelWrites);
+		await exec(`chmod 600 ${chmodPaths.map(q).join(" ")}`);
+
 		await restoreRepo(exec, {
 			workspace: VM_WORKSPACE,
 			bundlePath: bundle,
@@ -284,10 +318,7 @@ export async function provisionVm(sandbox: Sandbox, input: ProvisionInput): Prom
 			author: thread.author,
 			remoteURL: thread.repo.remoteURL,
 		});
-		await exec(`rm -f ${q(bundle)}`);
-		if (result !== null) {
-			const resultBundle = `${transfer}/result.bundle`;
-			await uploadBlob(sandbox, result, resultBundle);
+		if (resultBundle !== null) {
 			// The archive snapshot's head when the stored bundle holds it, else the last completed turn's head.
 			if (restoreHead !== "") {
 				try {
@@ -299,60 +330,64 @@ export async function provisionVm(sandbox: Sandbox, input: ProvisionInput): Prom
 			} else {
 				await applyResultBundle(exec, { workspace: VM_WORKSPACE, bundlePath: resultBundle, branch, head: resultHead });
 			}
-			await exec(`rm -f ${q(resultBundle)}`);
 		}
 
-		if (secrets !== null) {
-			const exclude: string[] = [];
-			for (const file of secrets.files) {
-				const target = `${VM_WORKSPACE}/${file.path}`;
-				// The checked-out repository may hold symlinks: the file must land inside the workspace.
-				const resolved = (await exec(`realpath -m -- ${q(target)}`)).trim();
-				if (!resolved.startsWith(`${VM_WORKSPACE}/`) || resolved.startsWith(`${VM_WORKSPACE}/.git/`)) {
-					throw new Error(`secret file ${file.path} resolves outside the workspace`);
-				}
-				await sandbox.files.write(target, new Blob([Buffer.from(file.content, "base64")]));
-				await exec(`chmod 600 ${q(target)}`);
-				exclude.push(`/${escapeIgnore(file.path)}`);
-			}
-			if (exclude.length > 0) {
-				const lines = exclude.map(q).join(" ");
-				await exec(`mkdir -p .git/info && printf '%s\\n' ${lines} >> .git/info/exclude`, { cwd: VM_WORKSPACE });
-			}
+		const postRepo: Promise<unknown>[] = [];
+
+		if (secrets !== null && secrets.files.length > 0) {
+			postRepo.push(
+				(async () => {
+					const exclude: string[] = [];
+					const secretChmods: string[] = [];
+					for (const file of secrets.files) {
+						const target = `${VM_WORKSPACE}/${file.path}`;
+						// The checked-out repository may hold symlinks: the file must land inside the workspace.
+						const resolved = (await exec(`realpath -m -- ${q(target)}`)).trim();
+						if (!resolved.startsWith(`${VM_WORKSPACE}/`) || resolved.startsWith(`${VM_WORKSPACE}/.git/`)) {
+							throw new Error(`secret file ${file.path} resolves outside the workspace`);
+						}
+						exclude.push(`/${escapeIgnore(file.path)}`);
+						secretChmods.push(target);
+					}
+					await Promise.all(
+						secrets.files.map(file =>
+							sandbox.files.write(`${VM_WORKSPACE}/${file.path}`, new Blob([Buffer.from(file.content, "base64")])),
+						),
+					);
+					const lines = exclude.map(q).join(" ");
+					await Promise.all([
+						exec(`chmod 600 ${secretChmods.map(q).join(" ")}`),
+						exec(`mkdir -p .git/info && printf '%s\\n' ${lines} >> .git/info/exclude`, { cwd: VM_WORKSPACE }),
+					]);
+				})(),
+			);
 		}
 
-		if (Object.keys(env).length > 0) {
-			const lines = Object.entries(env).map(([name, value]) => `${name}=${q(value)}\n`);
-			await sandbox.files.write(VM_ENV_FILE, lines.join(""));
-			await exec(`chmod 600 ${q(VM_ENV_FILE)}`);
-		}
-		if (maskSecrets) {
-			const masks = maskEntries(env, secrets?.files ?? []).map(entry => entry.value);
-			await sandbox.files.write(MASK_FILE, Bun.YAML.stringify(masks.map(content => ({ type: "plain", content, mode: "obfuscate" })), null, 2));
-			await exec(`chmod 600 ${q(MASK_FILE)}`);
+		if (sessionTar !== null) {
+			postRepo.push(
+				(async () => {
+					let tar = sessionTar;
+					if (exported !== null) {
+						const restored = `${transfer}/session-restored.tar`;
+						await reidentifySession(exec, { archive: tar, outPath: restored, sessionId: crypto.randomUUID() });
+						tar = restored;
+					}
+					let out: string;
+					try {
+						out = await exec(`omp session unpack ${q(tar)} --cwd ${q(VM_WORKSPACE)}`);
+					} catch (error) {
+						if (!(error instanceof ExecError)) throw error;
+						const reason = error.stderr.trim().split("\n").at(-1)?.trim().slice(0, 200) || `exit ${error.exitCode}`;
+						throw new Error(`the conversation did not unpack: ${reason}`);
+					}
+					const last = out.split("\n").map(line => line.trim()).filter(line => line !== "").at(-1);
+					if (last === undefined) throw new Error("the conversation did not unpack: omp session unpack printed no session file");
+					resumeFile = last;
+				})(),
+			);
 		}
 
-		const conversation = exported ?? session;
-		if (conversation !== null) {
-			let tar = `${transfer}/session.tar`;
-			await uploadBlob(sandbox, conversation, tar);
-			if (exported !== null) {
-				const restored = `${transfer}/session-restored.tar`;
-				await reidentifySession(exec, { archive: tar, outPath: restored, sessionId: crypto.randomUUID() });
-				tar = restored;
-			}
-			let out: string;
-			try {
-				out = await exec(`omp session unpack ${q(tar)} --cwd ${q(VM_WORKSPACE)}`);
-			} catch (error) {
-				if (!(error instanceof ExecError)) throw error;
-				const reason = error.stderr.trim().split("\n").at(-1)?.trim().slice(0, 200) || `exit ${error.exitCode}`;
-				throw new Error(`the conversation did not unpack: ${reason}`);
-			}
-			const last = out.split("\n").map(line => line.trim()).filter(line => line !== "").at(-1);
-			if (last === undefined) throw new Error("the conversation did not unpack: omp session unpack printed no session file");
-			resumeFile = last;
-		}
+		if (postRepo.length > 0) await Promise.all(postRepo);
 	} finally {
 		await exec(`rm -rf ${q(transfer)}`).catch(() => undefined);
 	}

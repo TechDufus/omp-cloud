@@ -211,11 +211,18 @@ export function idempotencyKey(task: LaunchTask, sessionId: string, toolCallId: 
 	return `omp-${createHash("sha256").update(`${sessionId}\0${toolCallId}\0${index}`).digest("hex").slice(0, 40)}`;
 }
 
+/** Resolves the workspace mode and git root in one check (`repo` when inside a git repo with a commit, else `scratch`). */
+async function probeWorkspace(cwd: string): Promise<{ workspace: Workspace; root: string | undefined }> {
+	const top = await gitRaw(cwd, ["rev-parse", "--show-toplevel"]);
+	if (top.code !== 0) return { workspace: "scratch", root: undefined };
+	const root = top.stdout.trim();
+	const hasCommit = (await gitRaw(root, ["rev-parse", "--verify", "HEAD^{commit}"])).code === 0;
+	return { workspace: hasCommit ? "repo" : "scratch", root };
+}
+
 /** `repo` when `cwd` is inside a git repository that has a commit, else `scratch`. */
 export async function defaultWorkspace(cwd: string): Promise<Workspace> {
-	const top = await gitRaw(cwd, ["rev-parse", "--show-toplevel"]);
-	if (top.code !== 0) return "scratch";
-	return (await gitRaw(top.stdout.trim(), ["rev-parse", "--verify", "HEAD^{commit}"])).code === 0 ? "repo" : "scratch";
+	return (await probeWorkspace(cwd)).workspace;
 }
 
 /** `provider/id[:thinking]` split; a suffix that is not a thinking level belongs to the id. */
@@ -322,7 +329,9 @@ export async function launchBatch(input: LaunchBatchInput): Promise<LaunchBatch>
 	const { host, cfg, client, signal } = input;
 	if (input.tasks.length < 1 || input.tasks.length > MAX_BATCH_TASKS) throw invalid(`a delegation takes 1 to ${MAX_BATCH_TASKS} tasks, got ${input.tasks.length}`);
 	const outcomes: LaunchOutcome[] = new Array(input.tasks.length);
-	const fallback = await defaultWorkspace(host.cwd);
+	const probed = await probeWorkspace(host.cwd);
+	const fallback = probed.workspace;
+	const repoRoot = probed.root;
 	// A pairing code in a prompt is refused before the service is asked anything.
 	let open = 0;
 	for (let index = 0; index < input.tasks.length; index++) {
@@ -372,6 +381,9 @@ export async function launchBatch(input: LaunchBatchInput): Promise<LaunchBatch>
 	const tmp = await mkdtemp(join(tmpdir(), "omp-cloud-"));
 	// Stops the naming requests when the batch ends, whichever way.
 	const launch = new AbortController();
+	let queue: Promise<unknown> = Promise.resolve();
+	let conversation: Promise<ConversationResult> | undefined;
+	const setups = new Map<string, Promise<SetupResult>>();
 	try {
 		const names = new Map<number, Promise<string>>(
 			plans.map(p => [
@@ -383,7 +395,6 @@ export async function launchBatch(input: LaunchBatchInput): Promise<LaunchBatch>
 
 		// Snapshots go one at a time: they share the repository's `refs/omp-cloud/handoff`.
 		const snapshots = new Map<string, Promise<Snapshot>>();
-		let queue: Promise<unknown> = Promise.resolve();
 		const snapshot = (wip: boolean, full: boolean): Promise<Snapshot> => {
 			const key = `${wip ? "wip" : "head"}-${full ? "full" : "delta"}`;
 			let snap = snapshots.get(key);
@@ -400,13 +411,11 @@ export async function launchBatch(input: LaunchBatchInput): Promise<LaunchBatch>
 			return snap;
 		};
 
-		let conversation: Promise<ConversationResult> | undefined;
 		const packed = (): Promise<ConversationResult> => {
 			conversation ??= packConversation({ sessionFile: host.sessionManager.getSessionFile(), tmpDir: tmp, env: input.env, dropFromToolCall: input.toolCallId });
 			return conversation;
 		};
 
-		const setups = new Map<string, Promise<SetupResult>>();
 		const setupFor = (workspace: Workspace, repoRoot: string): Promise<SetupResult> => {
 			let made = setups.get(workspace);
 			if (!made) {
@@ -435,24 +444,30 @@ export async function launchBatch(input: LaunchBatchInput): Promise<LaunchBatch>
 			const { index, task } = plan;
 			try {
 				signal?.throwIfAborted();
-				const conv: ConversationResult = task.conversation === "full" || (task.conversation === undefined && input.origin === "user") ? await packed() : { kind: "none" };
 				const wip = task.wip !== false;
 				const readOnly = plan.policy.readOnly === true;
+				const wantConv = task.conversation === "full" || (task.conversation === undefined && input.origin === "user");
+				// Start conversation packing, git snapshot, setup archive, MCP plan, author read and LLM title generation concurrently!
+				const [conv, name, initialSnap, made, shippedMcp, scratchAuthor] = await Promise.all([
+					wantConv ? packed() : Promise.resolve<ConversationResult>({ kind: "none" }),
+					names.get(index),
+					plan.workspace === "repo" ? snapshot(wip, false) : Promise.resolve<Snapshot | undefined>(undefined),
+					setupFor(plan.workspace, plan.workspace === "repo" ? (repoRoot ?? tmp) : tmp),
+					readOnly ? Promise.resolve<McpPlan>({ servers: [], summary: [], warnings: [] }) : mcp(),
+					plan.workspace === "repo" ? Promise.resolve<{ name: string; email: string } | undefined>(undefined) : readAuthor(host.cwd),
+				]);
+				let snap = initialSnap;
 				const local: string[] = [];
 				if (plan.warning !== "") local.push(plan.warning);
 				if (input.origin === "tool" && !subagent) local.push("this service predates subagent threads: its agents may ask questions, which arrive as [cloud] messages (answer with cloud answer)");
 				if (conv.kind === "too-large") local.push(`conversation is over ${MAX_CONVERSATION_BYTES / (1024 * 1024)} MiB; the cloud agent starts without it`);
-				const name = await names.get(index);
-				let snap: Snapshot | undefined = plan.workspace === "repo" ? await snapshot(wip, false) : undefined;
-				const made = await setupFor(plan.workspace, snap?.root ?? tmp);
 				local.push(...made.warnings);
-				const shippedMcp = readOnly ? { servers: [], summary: [], warnings: [] } : await mcp();
 				local.push(...shippedMcp.warnings);
 				if (!snap && cfg.secretFiles.length > 0) local.push("secretFiles are files of a repository: none shipped to a scratch thread");
 				const shipSetup = snap !== undefined && cfg.setup !== undefined && setupSupported;
 				if (snap && cfg.setup !== undefined && !setupSupported) local.push("the cloud service cannot run the setup of .omp-cloud.yml; it is not shipped");
 				const scratchEnv = snap ? {} : readSecretEnv(cfg.secretEnv, input.env);
-				const author = snap ? snap.author : await readAuthor(host.cwd);
+				const author = snap ? snap.author : (scratchAuthor ?? (await readAuthor(host.cwd)));
 				const common = {
 					prompt: plan.prompt,
 					model: plan.model,
@@ -527,6 +542,8 @@ export async function launchBatch(input: LaunchBatchInput): Promise<LaunchBatch>
 		return { defaultWorkspace: fallback, outcomes };
 	} finally {
 		launch.abort();
+		// Wait for in-flight tmp writers (pack/snapshot/setup) before removing tmp so rm never races with active child processes.
+		await Promise.allSettled([queue, ...(conversation ? [conversation] : []), ...setups.values()]);
 		await rm(tmp, { recursive: true, force: true });
 	}
 }

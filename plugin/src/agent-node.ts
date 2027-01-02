@@ -51,6 +51,7 @@ export class LiveAgents {
 	readonly #progress = new Map<string, { progress: AgentProgress; at: number }>();
 	readonly #children = new Map<string, LiveChild[]>();
 	readonly #changed = signal(0);
+	readonly #byThread = new Map<string, ReturnType<typeof signal<number>>>();
 	readonly #now: () => number;
 
 	constructor(now: () => number = Date.now) {
@@ -60,6 +61,21 @@ export class LiveAgents {
 	/** Counts every update; reading it in an accessor makes the node follow the ledger. */
 	version(): number {
 		return this.#changed();
+	}
+
+	/** Per-thread update counter so cards for Thread A never recompute on Thread B's events. */
+	versionOf(thread: string): number {
+		let s = this.#byThread.get(thread);
+		if (!s) {
+			s = signal(0);
+			this.#byThread.set(thread, s);
+		}
+		return s();
+	}
+
+	#bump(thread: string): void {
+		this.#changed.update(n => n + 1);
+		this.#byThread.get(thread)?.update(n => n + 1);
 	}
 
 	/**
@@ -78,7 +94,7 @@ export class LiveAgents {
 		if (progress === undefined) {
 			if (!this.#progress.delete(thread)) return;
 		} else this.#progress.set(thread, { progress, at: this.#now() });
-		this.#changed.update(n => n + 1);
+		this.#bump(thread);
 	}
 
 	/** The children `thread`'s agent started that the session has seen, oldest first. */
@@ -90,13 +106,16 @@ export class LiveAgents {
 		if (children.length === 0) {
 			if (!this.#children.delete(thread)) return;
 		} else this.#children.set(thread, [...children]);
-		this.#changed.update(n => n + 1);
+		this.#bump(thread);
 	}
 
 	clear(): void {
 		this.#progress.clear();
 		this.#children.clear();
+		const signals = [...this.#byThread.values()];
+		this.#byThread.clear();
 		this.#changed.update(n => n + 1);
+		for (const s of signals) s.update(n => n + 1);
 	}
 }
 

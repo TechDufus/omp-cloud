@@ -1,4 +1,4 @@
-import { sshSign } from "./sshsig";
+import { prepareSshSigner } from "./sshsig";
 
 /** Runs git with `args` in `opts.cwd`, `opts.input` on stdin, and returns stdout; throws when git exits non-zero. */
 export type RawGit = (args: string[], opts: { cwd: string; input?: Uint8Array }) => Promise<Uint8Array>;
@@ -48,9 +48,11 @@ export async function rewriteSigned(
 	const signatureHeader = (await text(["rev-parse", "--show-object-format"])) === "sha256" ? "gpgsig-sha256" : "gpgsig";
 	const head = await text(["rev-parse", "--verify", `${input.head}^{commit}`]);
 	const listing = await text(["rev-list", "--reverse", "--topo-order", head, ...(input.base === "" ? [] : [`^${input.base}`])]);
+	const shas = listing === "" ? [] : listing.split("\n");
+	let signMessage: ((message: Uint8Array, namespace?: string) => string) | null = null;
 	const rewrites = new Map<string, string>();
 	let rewritten = 0;
-	for (const sha of listing === "" ? [] : listing.split("\n")) {
+	for (const sha of shas) {
 		const raw = Buffer.from(await git(["cat-file", "commit", sha], { cwd }));
 		const split = raw.indexOf("\n\n");
 		const headers = raw.subarray(0, split === -1 ? raw.length : split).toString("latin1");
@@ -78,7 +80,8 @@ export async function rewriteSigned(
 			else kept.push(...entry.lines);
 		}
 		const payload = Buffer.concat([Buffer.from(kept.join("\n"), "latin1"), Buffer.from("\n\n"), message]);
-		const armored = sshSign(payload, input.privatePem).split("\n");
+		signMessage ??= prepareSshSigner(input.privatePem);
+		const armored = signMessage(payload).split("\n");
 		const signature = [`${signatureHeader} ${armored[0]}`, ...armored.slice(1).map((line) => ` ${line}`)];
 		const object = Buffer.concat([Buffer.from(`${kept.join("\n")}\n${signature.join("\n")}\n\n`, "latin1"), message]);
 		const written = await git(["hash-object", "-t", "commit", "-w", "--stdin"], { cwd, input: object });

@@ -29,9 +29,9 @@ export function tokenSha256(token: string): string {
 	return createHash("sha256").update(token, "utf8").digest("hex");
 }
 
-/** Whether the SHA-256 of `token` equals `expectedSha256`, compared in constant time over the 32-byte digests. */
-export function tokenMatches(token: string, expectedSha256: string): boolean {
-	const expected = Buffer.from(expectedSha256, "hex");
+/** Whether the SHA-256 of `token` equals `expectedSha256` (hex string or pre-decoded 32-byte digest), compared in constant time. */
+export function tokenMatches(token: string, expectedSha256: string | Buffer): boolean {
+	const expected = typeof expectedSha256 === "string" ? Buffer.from(expectedSha256, "hex") : expectedSha256;
 	const actual = createHash("sha256").update(token, "utf8").digest();
 	if (expected.length !== actual.length) return false;
 	return timingSafeEqual(actual, expected);
@@ -49,8 +49,8 @@ export function bearerToken(req: Request): string | null {
 
 /** What `authenticate` consults. */
 export interface AuthOptions {
-	/** Config.apiTokenSha256 */
-	apiTokenSha256: string;
+	/** Config.apiTokenSha256 (or pre-decoded 32-byte digest). */
+	apiTokenSha256: string | Buffer;
 	store: Pick<Store, "deviceByTokenSha256">;
 	/** True on the remote listener: only device tokens count there, the owner token is as good as unknown. */
 	deviceOnly: boolean;

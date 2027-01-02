@@ -296,7 +296,7 @@ export async function runSetup(args: SetupArgs, ctx: SetupContext): Promise<numb
 			process.stderr.write("omp-cloud: no terminal to ask on; run omp-cloud setup in a terminal, or pass --yes\n");
 			return 2;
 		}
-		if (!(await ctx.confirm("Continue? [Y/n]"))) {
+		if (!(await ctx.confirm("Continue? [Y/n]", true))) {
 			reporter.warn("nothing was changed");
 			return 1;
 		}

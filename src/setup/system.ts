@@ -633,8 +633,7 @@ async function lingerStep(user: string, skip: boolean, deps: SystemDeps): Promis
 async function uninstall(args: SystemArgs, deps: SystemDeps, state: RunState): Promise<void> {
 	const record = await readRecord(deps.root);
 	const user = args.user ?? record.linger?.user;
-	let lingerFailed = false;
-	await inOrder(deps, [
+	const removed = await inOrder(deps, [
 		() => removeSystemUnits({ root: deps.root, runner: deps.runner }),
 		async () => {
 			const files = [SUDOERS_FILE, `${SUDOERS_FILE}.tmp`, VMON_HELPER_PATH, VMON_SYNC_PATH, NODE_ENV_FILE, VMON_SYNC_STATE];
@@ -642,18 +641,15 @@ async function uninstall(args: SystemArgs, deps: SystemDeps, state: RunState): P
 			for (const dir of [dirname(VMON_HELPER_PATH), dirname(VMON_SYNC_STATE)]) await rmdir(join(deps.root, dir)).catch(() => undefined);
 			return { id: "system.uninstall.helper", status: "changed", detail: "removed the vibemon helper and its sudoers rule, and on a node the sync script and its server record" } satisfies StepResult;
 		},
-		async () => {
-			const step = await lingerUndoStep(record, user, deps);
-			lingerFailed = step.status === "failed";
-			return step;
-		},
+		() => lingerUndoStep(record, user, deps),
 	]);
-	if (args.purge && !lingerFailed) {
-		const removed = [...PURGE_PATHS, dirname(SETUP_RECORD)];
-		for (const path of removed) await rm(join(deps.root, path), { recursive: true, force: true });
+	// Purge only after every step above passed: a unit that would not stop may still run vmon on these files, and the record says whether linger is setup's to undo.
+	if (args.purge && removed) {
+		const purged = [...PURGE_PATHS, dirname(SETUP_RECORD)];
+		for (const path of purged) await rm(join(deps.root, path), { recursive: true, force: true });
 		const parent = join(deps.root, "/opt");
 		for (const name of await readdir(parent).catch(() => [])) if (name.startsWith(".vmon-install.")) await rm(join(parent, name), { recursive: true, force: true });
-		deps.reporter.report({ id: "system.uninstall.purge", status: "changed", detail: `removed ${removed.join(", ")}` });
+		deps.reporter.report({ id: "system.uninstall.purge", status: "changed", detail: `removed ${purged.join(", ")}` });
 		// --force: a node's purge leaves its VMM processes running, and userdel refuses a user that still has processes.
 		if ((await deps.runner(["id", "-u", VMM_USER])).code === 0) {
 			const removedUser = await deps.runner(["userdel", "--force", VMM_USER]);
@@ -662,7 +658,7 @@ async function uninstall(args: SystemArgs, deps: SystemDeps, state: RunState): P
 				: { id: "system.uninstall.vmm-user", status: "failed", detail: `userdel ${VMM_USER} failed: ${lastLine(removedUser.stderr)}`, fix: `sudo userdel --force ${VMM_USER}` });
 		}
 	} else if (args.purge) {
-		deps.reporter.report({ id: "system.uninstall.purge", status: "skipped", detail: `kept ${dirname(SETUP_RECORD)} (the linger record) and the vmon files: linger could not be undone` });
+		deps.reporter.report({ id: "system.uninstall.purge", status: "skipped", detail: `kept ${dirname(SETUP_RECORD)} (the linger record), vibemon and its data: an earlier step failed, so nothing was purged. Fix that step and run the uninstall again` });
 	}
 	state.linger = user === undefined ? false : await lingerOn(deps.root, user);
 }
