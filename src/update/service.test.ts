@@ -321,6 +321,65 @@ describe("auto", () => {
 		await h.service.tick();
 		expect(applied(h)).toBe(false);
 	});
+
+	/** What the applier records when the new version fails its health check and is rolled back. */
+	async function rolledBack(): Promise<void> {
+		await state.update((file) => {
+			file.applying = null;
+			file.error = "the service did not report 0.5.1 within 60 s (no answer); rolled back to 0.5.0";
+			file.last = { version: "0.5.1", notes: "n", at: "t", result: "failed", message: file.error };
+		});
+	}
+
+	test("a release whose apply failed is not applied again after later checks, whether the feed answers or not; it stays failed until a click", async () => {
+		const h = harness();
+		await ready(h);
+		h.clock.now = T0 + AUTO_QUIET_MS + 1;
+		await h.service.tick();
+		expect(applied(h)).toBe(true);
+		await rolledBack();
+		h.calls.length = 0;
+
+		// The next hourly check finds the same release still staged, long after the quiet period.
+		h.clock.now = T0 + FIRST_CHECK_DELAY_MS + CHECK_INTERVAL_MS;
+		await h.service.tick();
+		expect(h.feedCalls.count).toBe(2);
+		expect(applied(h)).toBe(false);
+		expect(await h.service.status()).toMatchObject({ state: "failed", staged: "0.5.1", error: "the service did not report 0.5.1 within 60 s (no answer); rolled back to 0.5.0" });
+
+		h.answer.current = { failure: new FeedError("failed", "GitHub answered 502") };
+		h.clock.now += CHECK_INTERVAL_MS;
+		await h.service.tick();
+		expect(h.feedCalls.count).toBe(3);
+		expect(applied(h)).toBe(false);
+		expect((await h.service.status()).state).toBe("failed");
+
+		expect(await h.service.apply()).toEqual({ version: "0.5.1" });
+	});
+
+	test("a failed apply holds back even when its error is gone from the state file", async () => {
+		const h = harness();
+		await ready(h);
+		await rolledBack();
+		await state.update((file) => {
+			file.error = null;
+		});
+		h.clock.now = T0 + 2 * AUTO_QUIET_MS;
+		await h.service.tick();
+		expect(applied(h)).toBe(false);
+		expect(h.service.autoReason).toBe("the last install of 0.5.1 failed");
+	});
+
+	test("a newer release after a failed apply is installed by itself, and the old failure is no longer shown", async () => {
+		const h = harness();
+		await ready(h);
+		await rolledBack();
+		h.answer.current = { release: fakeRelease(makeManifest("0.5.2"), { downloads: h.downloads }) };
+		h.clock.now = T0 + FIRST_CHECK_DELAY_MS + CHECK_INTERVAL_MS;
+		await h.service.tick();
+		expect(lines(h.calls).filter((line) => line.includes("systemd-run")).join("\n")).toContain("--version 0.5.2");
+		expect((await h.service.status()).applying).toMatchObject({ version: "0.5.2" });
+	});
 });
 
 describe("restartingForUpdate", () => {
@@ -420,6 +479,17 @@ describe("apply", () => {
 		await expect(h.service.apply()).rejects.toThrow("could not start the update: systemd-run omp-cloud-update failed: Unit omp-cloud-update.service already exists.");
 		expect((await state.read()).applying).toBeNull();
 		expect((await h.service.status()).state).toBe("ready");
+	});
+
+	test("a retry that cannot be started leaves the failed apply as it was", async () => {
+		const h = harness({ failRun: true });
+		await h.service.check();
+		await state.update((file) => {
+			file.error = "rolled back to 0.5.0";
+			file.last = { version: "0.5.1", notes: "n", at: "t", result: "failed", message: file.error };
+		});
+		await expect(h.service.apply()).rejects.toThrow("could not start the update");
+		expect(await h.service.status()).toMatchObject({ state: "failed", error: "rolled back to 0.5.0", last: { version: "0.5.1", result: "failed" } });
 	});
 
 	test("a failed apply keeps its release staged: failed, and Retry can apply again", async () => {

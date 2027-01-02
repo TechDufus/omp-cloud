@@ -276,7 +276,7 @@ Three routes read what a thread changed, without pulling the branch: they are co
 
 The service reads a release feed in the background, downloads and verifies a newer release, and installs it on one click, or by itself in `auto` mode when that needs no downtime. Only a [managed install](#the-managed-install) updates; a service run from a git checkout reports `unsupported` and is updated with `git pull`. Releases are GitHub Releases of `TechDufus/omp-cloud` (the default feed). A private repository or fork is read with a token ([`update.token`](#the-feed-and-its-token)); a public one is read anonymously. Each release pins the vibemon it was tested with ([vibemon](#vibemon)). The dashboard and the plugin show and apply updates through the routes below.
 
-**`auto`** installs a staged release by itself, checked once a minute, only when it is safe with no downtime: no thread is starting, working or waiting now and none has been for 10 minutes (a service that has just started counts as having been busy at its start), the installed vibemon is the tag `requires.vmon.version` names, and `requires.schema` equals the database's schema version. Otherwise the release stays `ready` for a click. It does not start while the state holds an `error`, so a failed update waits for the owner's click or for the next hourly check, which clears the error. The reasoning is in [Updating](updating.md#auto).
+**`auto`** installs a staged release by itself, checked once a minute, only when it is safe with no downtime: no thread is starting, working or waiting now and none has been for 10 minutes (a service that has just started counts as having been busy at its start), the installed vibemon is the tag `requires.vmon.version` names, and `requires.schema` equals the database's schema version. Otherwise the release stays `ready` for a click. It never installs a release whose last apply failed (`last.result` is `failed` and `last.version` is the staged version): that release waits for the owner's click, and only a newer release is installed by itself again. Nor does it start while the state holds an `error`. The reasoning is in [Updating](updating.md#auto).
 
 ### Health
 
@@ -313,7 +313,7 @@ While the service starts, the API listener answers `503` `{"error": "the service
   | `applying` | An apply is running: `applying` names its step |
   | `checking` | This process is reading the feed |
   | `downloading` | It is downloading and verifying a newer release |
-  | `failed` | `error` says why the last check, download or apply failed. A release that is still staged can be applied again |
+  | `failed` | `error` says why the last check, download or apply failed. A release that is still staged can be applied again. A check clears the error of an earlier check or download, not that of a failed apply while its release is staged |
   | `ready` | A release newer than the running one is downloaded, verified and staged (`staged`) |
   | `idle` | Nothing to do |
 

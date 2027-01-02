@@ -3,7 +3,7 @@ import { type FeedSpec, parseFeedSpec } from "./feed-spec";
 import type { UpdateSettings } from "./db";
 import { type AppLayout, ensureLayout } from "./layout";
 import { compareVersions, type ReleaseArch, type ReleaseManifest } from "./manifest";
-import { autoDecision, CHECKOUT_MESSAGE, deriveState, applyRunning, readyRelease, type UpdateState } from "./policy";
+import { autoDecision, CHECKOUT_MESSAGE, deriveState, applyRunning, failedApply, readyRelease, type UpdateState } from "./policy";
 import { isStaged, stageRelease } from "./stage";
 import { emptyState, type StateStore, type UpdateStateFile } from "./state";
 import { OMP_UNITS } from "./omp-units";
@@ -149,7 +149,8 @@ export class UpdateService {
 		this.#phase = "checking";
 		await this.#settle();
 		await state.update((file) => {
-			file.error = null;
+			// The error of a failed apply stays while its release is staged: it is why that release waits for a click.
+			if (!failedApply(file, file.staged)) file.error = null;
 		});
 		try {
 			const settings = this.#deps.settings();
@@ -164,7 +165,11 @@ export class UpdateService {
 			await state.update((file) => {
 				file.checked = new Date(this.#now()).toISOString();
 				file.latest = { manifest, publishedAt: release.publishedAt };
-				if (!newer || (file.staged !== null && file.staged !== manifest.version)) file.staged = null;
+				if (!newer || (file.staged !== null && file.staged !== manifest.version)) {
+					file.staged = null;
+					// Whatever error is left here is of an apply of the release that is no longer staged.
+					file.error = null;
+				}
 			});
 			if (!newer) return;
 			if (!(await isStaged(layout, manifest, this.#deps.arch))) {
@@ -212,6 +217,7 @@ export class UpdateService {
 		const busyThreads = this.#deps.busyThreads();
 		const decision = autoDecision({
 			ready: true,
+			failed: failedApply(file, manifest.version),
 			busyThreads,
 			quietMs: busyThreads > 0 ? 0 : now - this.#lastBusyAt,
 			vmonInstalled: await this.#deps.vmon.installed(),
@@ -241,6 +247,7 @@ export class UpdateService {
 			throw new UpdateConflict(`the staged omp-cloud ${manifest.version} is missing or damaged; check for updates again`);
 		}
 		const startedAt = new Date(this.#now()).toISOString();
+		const before = { error: file.error, last: file.last };
 		await state.update((next) => {
 			next.applying = { version: manifest.version, step: "starting", startedAt, from: this.#deps.current.version, backup: "" };
 			next.error = null;
@@ -254,8 +261,12 @@ export class UpdateService {
 				{ env: { ...(await this.#units.environment(this.#deps.settings().unit)), OMP_CLOUD_APP_DIR: layout.dir } },
 			);
 		} catch (error) {
+			// Nothing was tried: what the last apply came to stands, so a failed release still waits for a click.
 			await state.update((next) => {
-				if (next.applying?.startedAt === startedAt) next.applying = null;
+				if (next.applying?.startedAt !== startedAt) return;
+				next.applying = null;
+				next.error = before.error;
+				next.last = before.last;
 			});
 			throw new UpdateConflict(`could not start the update: ${error instanceof Error ? error.message : String(error)}`);
 		}

@@ -28,7 +28,7 @@ Clicking runs the update outside the service, as a transient unit (`systemd-run 
 
 ## `auto`
 
-`update.mode: auto` installs by itself only when that costs no one anything: no thread is starting, working or waiting and none has been for 10 minutes, the release runs on the vibemon that is installed (a vibemon upgrade needs root and restarts vibemon, which re-runs any turn that is working, see [below](#vibemon-is-pinned)), and it needs no new database schema (a migration is one way). Otherwise the update stays `ready` and waits for a click. `off` never checks by itself.
+`update.mode: auto` installs by itself only when that costs no one anything: no thread is starting, working or waiting and none has been for 10 minutes, the release runs on the vibemon that is installed (a vibemon upgrade needs root and restarts vibemon, which re-runs any turn that is working, see [below](#vibemon-is-pinned)), and it needs no new database schema (a migration is one way). Otherwise the update stays `ready` and waits for a click. A release whose install failed is not tried again by itself, because every try restarts the service: it stays `failed` with its error until you click Retry or a newer release arrives. `off` never checks by itself.
 
 ## vibemon is pinned
 

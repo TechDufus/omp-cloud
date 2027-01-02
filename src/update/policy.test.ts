@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { applyRunning, AUTO_QUIET_MS, autoDecision, type AutoInput, APPLY_STALE_MS, CHECKOUT_MESSAGE, deriveState, readyRelease } from "./policy";
+import { applyRunning, AUTO_QUIET_MS, autoDecision, type AutoInput, APPLY_STALE_MS, CHECKOUT_MESSAGE, deriveState, failedApply, readyRelease } from "./policy";
 import { emptyState, type UpdateStateFile } from "./state";
 import { makeManifest } from "./test-support";
 
 const SAFE: AutoInput = {
 	ready: true,
+	failed: false,
 	busyThreads: 0,
 	quietMs: AUTO_QUIET_MS,
 	vmonInstalled: "v0.4.0",
@@ -19,6 +20,7 @@ describe("autoDecision", () => {
 
 	const table: [string, Partial<AutoInput>, string][] = [
 		["nothing staged", { ready: false }, "nothing is ready"],
+		["its last apply failed", { failed: true }, "the last install of 0.5.1 failed"],
 		["one thread busy", { busyThreads: 1 }, "1 thread is starting, working or waiting"],
 		["three threads busy", { busyThreads: 3 }, "3 threads are starting, working or waiting"],
 		["quiet for 9m59s", { quietMs: AUTO_QUIET_MS - 1 }, "a thread was busy less than 10 minutes ago"],
@@ -39,6 +41,18 @@ function file(change: (state: UpdateStateFile) => void): UpdateStateFile {
 	change(state);
 	return state;
 }
+
+describe("failedApply", () => {
+	const last = (version: string, result: "installed" | "failed") => file((state) => (state.last = { version, notes: "", at: "t", result, message: "m" }));
+
+	test("is true only for the version whose last apply failed", () => {
+		expect(failedApply(last("0.5.1", "failed"), "0.5.1")).toBe(true);
+		expect(failedApply(last("0.5.1", "failed"), "0.5.2")).toBe(false);
+		expect(failedApply(last("0.5.1", "failed"), null)).toBe(false);
+		expect(failedApply(last("0.5.1", "installed"), "0.5.1")).toBe(false);
+		expect(failedApply(emptyState(), "0.5.1")).toBe(false);
+	});
+});
 
 const NOW = Date.parse("2026-10-21T12:00:00Z");
 
